@@ -842,22 +842,34 @@ def _tint_scores(rgb: np.ndarray) -> dict:
             for name in ("黄", "蓝", "粉", "绿")}
 
 
-def _tint_hit(score: np.ndarray, trend: np.ndarray, resid: np.ndarray,
-              limit: float) -> np.ndarray:
-    """“确实往这个色上偏”的像素：绝对方向，或比局部纸面明显更黄。
+def _tint_cast(trend: np.ndarray) -> bool:
+    """纸面自己是否带色偏（趋势中位 < -8）。抽样 1/8：中位数对抽样不敏感。"""
+    return float(np.median(trend[::8, ::8])) < -8.0
 
-    白纸上两者等价（纸面不偏色，绝对值为正就是黄）。整页带色偏的拍屏
+
+def _tint_dir(score: np.ndarray, trend: np.ndarray,
+              relative: bool) -> np.ndarray:
+    """方向门：“确实往这个色上偏”。
+
+    白纸上只看绝对值（纸面不偏色，值为正就是黄）；整页带色偏的拍屏
     （蓝灰底的代码页）里，水印笔画自身的偏色量仍是负的——实测纸面 -55、
     笔画 -15——只看绝对值会把整页水印判掉，真值召回只有 0.26；改成
     “比纸面黄 _TINT_REL_MARGIN 级”后掩膜召回 0.39→0.45（余量再放小到
-    12 时召回 0.54，但解冷从 0.07 升到 0.11，过不了基线）。只在纸面
-    本身带色偏（趋势中位 < -8）时才这么判：白纸上放开这道门，纸面纹理、
-    浅色渐变都会漏进来。
+    12 时召回 0.54，但解冷从 0.07 升到 0.11，过不了基线）。
+
+    relative 由调用方算一次传进来（见 _tint_cast）：大图上这道门要在缩图和
+    原分辨率各用一次，自己再算一遍趋势中位数是白花的时间。
     """
     gate = score > 0.5
-    if float(np.median(trend)) < -8.0:
+    if relative:
         gate = gate | (score > trend + _TINT_REL_MARGIN)
-    return (resid > limit) & gate
+    return gate
+
+
+def _tint_hit(score: np.ndarray, trend: np.ndarray, resid: np.ndarray,
+              limit: float, relative: bool) -> np.ndarray:
+    """“比纸面偏色够多”的像素：残差过线 + 方向门（见 _tint_dir）。"""
+    return (resid > limit) & _tint_dir(score, trend, relative)
 
 
 def looks_like_photo(rgb: np.ndarray, limit: int = 25) -> bool:
@@ -1104,8 +1116,7 @@ def detect_light_watermark(rgb: np.ndarray, diff=None, gmin: int = _PALE_GREEN,
     trend = _local_trend(score, pale)
     resid = score - trend
     limit = _robust_threshold(resid[pale], floor=2.0, cap=8.0)
-    # 方向门（同 _tint_hit）：白纸上按绝对值，整页带色偏的拍屏按“比纸更黄”
-    return _tint_hit(score, trend, resid, limit) & pale
+    return _tint_hit(score, trend, resid, limit, _tint_cast(trend)) & pale
 
 
 def estimate_tint_ref(rgb: np.ndarray, mask: np.ndarray,
@@ -1574,6 +1585,43 @@ def _restore_paper(fixed: np.ndarray, source: np.ndarray, mask: np.ndarray,
     if not fill.any():
         return fixed
     out[fill] = paper[fill]
+    np.clip(out, 0, 255, out=out)
+    return out.astype(np.uint8)
+
+
+def _deyellow_text(fixed: np.ndarray, source: np.ndarray, mask: np.ndarray,
+                   stats=None, radius: int = 4) -> np.ndarray:
+    """压在文字上的笔画：只中和“偏黄量”，亮度一点都不动。
+
+    掩膜里那批深色像素（代码文字、表格线）一直没被反解：按区域 α 扣除时，
+    α 是在纸面上估的，字上的真实 α 小得多，硬拿纸面的 α 去反解会把字压黑
+    （实测 109→50，同页未覆盖文字是 115）——看着比黄还糟。
+
+    用户对字上那层黄的观感只需要“颜色回去”：保持亮度 L 不变，沿“R、G 降，
+    B 升”的中和方向扣掉偏黄量，扣到本地未覆盖文字的水平为止。色度 > 35 的
+    像素（蓝色关键字、绿色数字、红色字符串）不碰，只动中性文字。
+    """
+    if mask is None or not mask.any():
+        return fixed
+    luma, chroma = stats if stats is not None else _luma_chroma(source)
+    arr = source.astype(np.float32)
+    yellow = (arr[..., 0] + arr[..., 1]) * 0.5 - arr[..., 2]
+    dark = luma < 140.0
+    far = dark & ~_grow_mask(mask, 24)
+    if not far.any():
+        return fixed
+    base = float(np.median(yellow[far]))          # 本页未覆盖文字的偏黄量
+    over = np.clip(yellow - base, 0.0, 30.0)
+    sel = _grow_mask(mask, radius) & dark & (chroma < 35) & (over > 6.0)
+    if not sel.any():
+        return fixed
+    # 保亮度方向解：dR = dG = -p、dB = q，p + q = k（黄度降 k）、
+    # -0.886p + 0.114q = 0（亮度不变）→ q = 7.77p
+    p = over / 8.77
+    out = fixed.astype(np.float32).copy()
+    out[sel, 0] = arr[sel, 0] - p[sel]
+    out[sel, 1] = arr[sel, 1] - p[sel]
+    out[sel, 2] = arr[sel, 2] + 7.77 * p[sel]
     np.clip(out, 0, 255, out=out)
     return out.astype(np.uint8)
 
@@ -2208,7 +2256,8 @@ def _recall_mask(rgb: np.ndarray, mask: np.ndarray, tint: str,
     if got is None:
         return mask
     score, resid, pale, limit, trend = got
-    soft = _tint_hit(score, trend, resid, 0.35 * limit) & pale
+    soft = _tint_hit(score, trend, resid, 0.35 * limit,
+                     _tint_cast(trend)) & pale
     grow = mask
     for _ in range(8):
         grown = _grow_mask(grow, 1)
@@ -2290,7 +2339,9 @@ def _detect_mask(rgb: np.ndarray, tint: str, stats=None) -> np.ndarray:
     if got is None:
         return np.zeros((height, width), dtype=bool)
     score_s, resid_s, pale_s, limit_s, trend_s = got
-    mask = _thin_strokes(_tint_hit(score_s, trend_s, resid_s, limit_s) & pale_s)
+    relative = _tint_cast(trend_s)
+    mask = _thin_strokes(_tint_hit(score_s, trend_s, resid_s, limit_s,
+                                   relative) & pale_s)
     if not mask.any():
         return np.zeros((height, width), dtype=bool)
     # 放大只决定“哪些像素算水印”，边界不至于肥成一片：局部趋势（贵的那一步）
@@ -2307,11 +2358,8 @@ def _detect_mask(rgb: np.ndarray, tint: str, stats=None) -> np.ndarray:
     pale = ((luma > _PALE_LUMA) & (chroma < _PALE_CHROMA)
             & (rgb[..., 1] >= _PALE_GREEN))
     score = _tint_score(rgb.astype(np.float32), tint)
-    # 方向门跟缩图那边保持一致（色偏判定也用缩图上的趋势，省一次中位数）
-    gate = score > 0.5
-    if float(np.median(trend_s)) < -8.0:
-        gate = gate | (score > trend + _TINT_REL_MARGIN)
-    return mask & pale & gate
+    # 方向门复用缩图上算好的 relative，不在原分辨率重算一遍残差/中位数
+    return mask & pale & _tint_dir(score, trend, relative)
 
 
 def _self_check(before: np.ndarray, after: np.ndarray, mask: np.ndarray,
@@ -2704,6 +2752,8 @@ def _clean_light_core(rgb: np.ndarray, sens: float = 0.0):
     # （铺纸色会把纸纹一起抹平，合成样本上误差反而上升）。
     if (_left_residual_share(rgb, first, mask) or 0.0) > 0.25:
         first = _restore_paper(first, rgb, mask)
+    # 压在文字上的笔画：不反解（会把字压黑），只中和那层黄（见 _deyellow_text）
+    first = _deyellow_text(first, rgb, mask, stats=stats)
     # 像素级自检：同一把尺子量输入和输出的残留，解完更差就整张退回原像素
     first, passed, checked = _self_check(rgb, first, mask, tint)
     if not passed:
