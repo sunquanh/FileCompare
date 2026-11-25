@@ -842,6 +842,24 @@ def _tint_scores(rgb: np.ndarray) -> dict:
             for name in ("黄", "蓝", "粉", "绿")}
 
 
+def _tint_hit(score: np.ndarray, trend: np.ndarray, resid: np.ndarray,
+              limit: float) -> np.ndarray:
+    """“确实往这个色上偏”的像素：绝对方向，或比局部纸面明显更黄。
+
+    白纸上两者等价（纸面不偏色，绝对值为正就是黄）。整页带色偏的拍屏
+    （蓝灰底的代码页）里，水印笔画自身的偏色量仍是负的——实测纸面 -55、
+    笔画 -15——只看绝对值会把整页水印判掉，真值召回只有 0.26；改成
+    “比纸面黄 _TINT_REL_MARGIN 级”后掩膜召回 0.39→0.45（余量再放小到
+    12 时召回 0.54，但解冷从 0.07 升到 0.11，过不了基线）。只在纸面
+    本身带色偏（趋势中位 < -8）时才这么判：白纸上放开这道门，纸面纹理、
+    浅色渐变都会漏进来。
+    """
+    gate = score > 0.5
+    if float(np.median(trend)) < -8.0:
+        gate = gate | (score > trend + _TINT_REL_MARGIN)
+    return (resid > limit) & gate
+
+
 def looks_like_photo(rgb: np.ndarray, limit: int = 25) -> bool:
     """照片护栏：文档截图的中位色度近 0（白纸），人像/风景随便就 30~60。
 
@@ -865,6 +883,10 @@ def looks_like_photo(rgb: np.ndarray, limit: int = 25) -> bool:
 # 三张干净照片亮面只有 0.18/0.02/0.00。两条同时过线才当纸面。
 _PAPER_BRIGHT = 0.55
 _PAPER_PALE = 0.25
+# 纸面要有字：拍屏的代码页/文档页面上深色笔画占 0.8%~9.4%；蓝天、白墙、
+# 纯色背景是 0.00（基准里的 photo_blue_sky / clean_photo 就栽在这儿——
+# 亮、色度也均匀，只靠前两条会把它们当纸面，于是跳过照片护栏、没人管）。
+_PAPER_INK = 0.005
 
 
 def _paper_page(rgb: np.ndarray, limit_bright: float = _PAPER_BRIGHT,
@@ -882,6 +904,8 @@ def _paper_page(rgb: np.ndarray, limit_bright: float = _PAPER_BRIGHT,
     bright_share = float(bright.mean())
     if bright_share < limit_bright:
         return False
+    if float((luma < 128.0).mean()) < _PAPER_INK:
+        return False          # 没有字：蓝天、白墙是照片，不是纸面
     # “不饱和”不能用绝对色度切：整页都有色偏的屏摄（蓝调屏幕、暖光台灯）
     # 纸面色度本来就有 30~60，硬门 chroma<35 会把一整页代码判成照片纹理，
     # 于是原样放过——用户拍屏照片“点了基本没变化”就是这么来的。改成
@@ -981,6 +1005,8 @@ def _stroke_density(mask: np.ndarray, min_neighbours: int = 3) -> float:
 _PALE_LUMA = 140.0
 _PALE_CHROMA = 45.0
 _PALE_GREEN = 120
+# 整页带色偏时，“偏这个色”改按“比局部纸面黄多少”判（见 _tint_hit）
+_TINT_REL_MARGIN = 16.0
 # 照片路径的整图护栏。网格检测逐格只占自己的一小块（格内 25% 上限），但九格
 # 加起来可以是很大一片：真实干净照片（毕业典礼、宿舍合影，1600×1200）实测
 # 并集 15%~18%，而且九格各投各的色系（蓝/绿/黄/深黄各来一份）；合成水印
@@ -1047,9 +1073,10 @@ def _tint_residual(rgb: np.ndarray, tint: str, stats=None):
     if not pale.any():
         return None
     score = _tint_score(rgb.astype(np.float32), tint)
-    resid = score - _local_trend(score, pale)
+    trend = _local_trend(score, pale)
+    resid = score - trend
     limit = _robust_threshold(resid[pale], floor=2.0, cap=8.0)
-    return score, resid, pale, limit
+    return score, resid, pale, limit, trend
 
 
 def detect_light_watermark(rgb: np.ndarray, diff=None, gmin: int = _PALE_GREEN,
@@ -1074,11 +1101,11 @@ def detect_light_watermark(rgb: np.ndarray, diff=None, gmin: int = _PALE_GREEN,
     if diff is not None:
         # 复检残影时调用方给的是绝对差门（要问“还剩多少偏色”），照旧直接用
         return (score > float(diff)) & pale
-    resid = score - _local_trend(score, pale)
+    trend = _local_trend(score, pale)
+    resid = score - trend
     limit = _robust_threshold(resid[pale], floor=2.0, cap=8.0)
-    # 绝对方向门（同 detect_tint）：彩色底上的白字/高光“比周围纸面淡”，
-    # 但它自己并不偏这个色，偏色量≈0，不能当成水印
-    return (resid > limit) & pale & (score > 0.5)
+    # 方向门（同 _tint_hit）：白纸上按绝对值，整页带色偏的拍屏按“比纸更黄”
+    return _tint_hit(score, trend, resid, limit) & pale
 
 
 def estimate_tint_ref(rgb: np.ndarray, mask: np.ndarray,
@@ -2180,8 +2207,8 @@ def _recall_mask(rgb: np.ndarray, mask: np.ndarray, tint: str,
     got = _tint_residual(rgb, tint, stats)
     if got is None:
         return mask
-    score, resid, pale, limit = got
-    soft = (resid > 0.35 * limit) & pale & (score > 0.5)
+    score, resid, pale, limit, trend = got
+    soft = _tint_hit(score, trend, resid, 0.35 * limit) & pale
     grow = mask
     for _ in range(8):
         grown = _grow_mask(grow, 1)
@@ -2262,8 +2289,8 @@ def _detect_mask(rgb: np.ndarray, tint: str, stats=None) -> np.ndarray:
     got = _tint_residual(small, tint)
     if got is None:
         return np.zeros((height, width), dtype=bool)
-    score_s, resid_s, pale_s, limit_s = got
-    mask = _thin_strokes((resid_s > limit_s) & pale_s & (score_s > 0.5))
+    score_s, resid_s, pale_s, limit_s, trend_s = got
+    mask = _thin_strokes(_tint_hit(score_s, trend_s, resid_s, limit_s) & pale_s)
     if not mask.any():
         return np.zeros((height, width), dtype=bool)
     # 放大只决定“哪些像素算水印”，边界不至于肥成一片：局部趋势（贵的那一步）
@@ -2272,11 +2299,19 @@ def _detect_mask(rgb: np.ndarray, tint: str, stats=None) -> np.ndarray:
     # 掩膜面积涨到原来的 2.8 倍，反解时白动一圈纸面。
     mask = np.repeat(np.repeat(mask, step, axis=0), step, axis=1)
     mask = mask[:height, :width]
+    # 趋势是低频量，直接放大就够（跟掩膜同一套最近邻放大），不必在原分辨率
+    # 再算一遍——那是 12 MP 上最贵的一步
+    trend = np.repeat(np.repeat(trend_s, step, axis=0), step, axis=1)
+    trend = trend[:height, :width]
     luma, chroma = stats if stats is not None else _luma_chroma(rgb)
     pale = ((luma > _PALE_LUMA) & (chroma < _PALE_CHROMA)
             & (rgb[..., 1] >= _PALE_GREEN))
     score = _tint_score(rgb.astype(np.float32), tint)
-    return mask & pale & (score > 0.5)
+    # 方向门跟缩图那边保持一致（色偏判定也用缩图上的趋势，省一次中位数）
+    gate = score > 0.5
+    if float(np.median(trend_s)) < -8.0:
+        gate = gate | (score > trend + _TINT_REL_MARGIN)
+    return mask & pale & gate
 
 
 def _self_check(before: np.ndarray, after: np.ndarray, mask: np.ndarray,
@@ -2298,7 +2333,7 @@ def _self_check(before: np.ndarray, after: np.ndarray, mask: np.ndarray,
     got = _tint_residual(before, tint)
     if got is None or not keep.any():
         return after, True, ""
-    _score, resid_before, pale, limit = got
+    _score, resid_before, pale, limit, _trend = got
     # 同一把尺子（同一批“够亮”像素、同一个自噪声门限）量两次，才比得出
     # “这次动手是不是亏了”；各自重估门限会把差异算进噪声里。
     score_after = _tint_score(after.astype(np.float32), tint)
