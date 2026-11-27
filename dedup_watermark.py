@@ -2919,14 +2919,10 @@ def _clean_light_core(rgb: np.ndarray, sens: float = 0.0):
     # 方向从这张图的笔画里量，纸色用分块中位，弱覆盖像素不会被按满 α 压暗。
     first = _project_light_watermark(rgb, tint=tint, ref=ref, mask=mask)
     first = _flatten_background(first, mask)
-    # 反解只解颜色，拍屏这类图上还会留一层看得见的灰印子：只有“笔画
-    # 像素仍明显偏黄”超过四分之一时才铺纸色。已经解干净的图不进这条路
-    # （铺纸色会把纸纹一起抹平，合成样本上误差反而上升）。
-    # 铺纸色（原 _restore_paper）不再调用：拍屏样本真值 left15 0.218→0.216，
+    # 铺纸色（原 _restore_paper）已整段删掉：拍屏样本真值 left15 0.218→0.216，
     # 等于没动，掩膜外却多改 1.2 万像素（damage 涨三成）；文档样本也没靠它
-    # 救回——它只是把“没解净”换成“纸纹被抹平”。下面的字对比度护栏仍留着
-    # flat 这条退路，将来真找到只在“字被磨软”时生效的铺法再接回来。
-    flat = None
+    # 救回。它只是把“没解净”换成“纸纹被抹平”，所以连字对比度护栏里那条
+    # “退到铺纸色之前再试一次”的备用路径一起拿掉，别留永远走不到的分支。
     # 压在文字上的笔画：不反解（会把字压黑），只中和那层黄（见 _deyellow_text）
     first = _deyellow_text(first, rgb, mask, stats=stats)
     # 像素级自检：同一把尺子量输入和输出的残留，解完更差就整张退回原像素
@@ -2967,23 +2963,12 @@ def _clean_light_core(rgb: np.ndarray, sens: float = 0.0):
     if ink is not None:
         after = _ink_contrast(_luma_chroma(first)[0], ink, paper)
         if _ink_soft(edge0, after):
-            # 最可能压暗纸面的是铺纸色：先退到它之前重来一次，能救回
-            # 画面就别整张回退（反解本身通常是无害的）。
-            alt = (None if flat is None else
-                   _deyellow_text(np.array(flat, copy=True), rgb, mask,
-                                  stats=stats))
-            if alt is not None:
-                alt_c = _ink_contrast(_luma_chroma(alt)[0], ink, paper)
-                if not _ink_soft(edge0, alt_c):
-                    first, after = alt, alt_c
-                    checked += "（铺纸色会把字磨软，已放弃）"
-            if _ink_soft(edge0, after):
-                return (np.array(rgb, dtype=np.uint8, copy=True),
-                        LightStatus("unchanged",
-                                    f"{tint}色水印检出，但深色笔画对比度会掉 "
-                                    f"{edge0 - after:.0f} 级"
-                                    f"（{_ink_lost(edge0, after):.0%}），"
-                                    "已回退"))
+            return (np.array(rgb, dtype=np.uint8, copy=True),
+                    LightStatus("unchanged",
+                                f"{tint}色水印检出，但深色笔画对比度会掉 "
+                                f"{edge0 - after:.0f} 级"
+                                f"（{_ink_lost(edge0, after):.0%}），"
+                                "已回退"))
     # 状态诚实：解完还留着“一眼看得见”的黄就报 partial，别报 clean。
     # 均值看不出来（大片解干净的区域会把残留稀释，解过头的反向偏差又能
     # 抵消），所以统一按“掩膜内黄度残留 >15 的像素占比”——拍屏代码页
