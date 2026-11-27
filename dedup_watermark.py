@@ -1893,7 +1893,8 @@ class LightStatus:
     boxes: list = field(default_factory=list)
 
 
-def detect_light_in_box(rgb, box, tint=None, source="box", sens=0.0):
+def detect_light_in_box(rgb, box, tint=None, source="box", sens=0.0,
+                        radius_div=None):
     """框内局部检测浅色水印，返回 LightDetection。
 
     背景取框外一圈中位色，色调在框内投票，阈值按框内投影分布自定——
@@ -1941,9 +1942,17 @@ def detect_light_in_box(rgb, box, tint=None, source="box", sens=0.0):
         要在框外一圈取邻域像素，所以不能只留框内的那一小块。
         """
         crop = _blur3(arr[by0:by1, bx0:bx1])
-        radius = max(8, min(crop.shape[:2]) // 8)
+        # 默认按笔画尺度（短边 1/8）。radius_div 给整片区域用：拍屏页的
+        # 水印是一条 64px 宽的实心带，框高 505 时 1/8 只有 63，和带同宽——
+        # 带芯被当成低频背景减光，种子掩膜的中位投影只剩 1.0（全是噪声）；
+        # 放到 1/3（168）后是 16.1，掩膜才真的落在带上。但细笔画水印
+        # （2~3px）被 3 倍半径一减就没了（实测四个用户框用例直接检不出），
+        # 所以不按来源改默认值，只给 _unblend_band 里的粗尺度那一递用。
+        div = 8 if radius_div is None else max(1, int(radius_div))
+        radius = max(8, min(crop.shape[:2]) // div)
         names = (tint,) if tint else tuple(BOX_TINT_REFS)
         best_name, best_count, best_score = "", 0, 0.0
+        cands = []
         best_mask = np.zeros((ch, cw), dtype=bool)
         for name in names:
             ref = BOX_TINT_REFS[name]
@@ -1971,6 +1980,7 @@ def detect_light_in_box(rgb, box, tint=None, source="box", sens=0.0):
                     np.asarray(ref, dtype=np.float32) - bg)))
                 local &= (raw / max(norm, 1.0) <= 0.75)
             count = int(local.sum())
+            dev = 0.0
             # 偏离幅度门（逐色系）：这个色系的掩膜相对背景的中位偏离太小，
             # 说明它只是底色本身的波动，不是真水印——不让它参与赢家投票。
             # 否则一个假阳性色系会靠数量赢过真水印，再在事后把整格判死
@@ -2009,12 +2019,24 @@ def detect_light_in_box(rgb, box, tint=None, source="box", sens=0.0):
                 # 真水印（实测：用户真图框里蓝掩膜占框 34.6%，黄水印只有几万像素）。
                 if count > (y1 - y0) * (x1 - x0) * 0.30:
                     continue
-            if count > best_count:
-                best_mask[:] = False
-                best_mask[by0:by1, bx0:bx1] = local
-                best_name, best_count = name, count
-                best_score = (float(np.median(score[local])) / limit
-                              if local.any() else 0.0)
+            cands.append((name, count, dev, local,
+                          float(np.median(score[local])) / limit
+                          if count else 0.0))
+        if not cands:
+            return "", None, 0.0, "", bg
+        # 两段式投票：先按像素数选（历史标定就是它），只有计数冠军的信号
+        # 太弱时才改按 强度 × 数量。拍屏页的底色噪声就属于后者：粉最强
+        # 10% 只偏离 9，却靠 34,726px 压过偏离 53 的黄（27,900px），按粉
+        # 反解 left15 只从 0.692 掉到 0.680，看着像“已处理”。反过来，只
+        # 要计数冠军的偏离还像个水印（≥12），就照旧按数量——全局改成质量
+        # 投票实测会把薄笔画用例的色系投到蓝/绿上。拍屏页的粉是 9、真水印
+        # 黄是 53；合成薄笔画的计数冠军是 13（仍算有信号，不该被改掉）。
+        win = max(cands, key=lambda c: c[1])
+        if win[2] < 12.0:
+            win = max(cands, key=lambda c: c[1] * c[2])
+        best_name, best_count, _dev, local, best_score = win
+        best_mask[:] = False
+        best_mask[by0:by1, bx0:bx1] = local
         # 占比太小不算水印（框内至少千分之一且 ≥100 像素）；占比超过七成
         # 多半是整块底色被当成水印（比如一整片黄沙滩），也不认、且明确拒。
         # 注：去趋势会把均匀填充吃掉，均匀色块的掩膜到不了七成，这条目前
@@ -2099,7 +2121,132 @@ def _estimate_box_ref(arr, det, fixed_ref):
     return tuple(float(v) for v in np.clip(est, 0, 255))
 
 
-def undo_light_in_box(rgb, box, tint=None, ref=None, strength=1.0, sens=0.0):
+def _unblend_band(rgb, det, box, sens=0.0):
+    """框内“整片实心色带”水印的逐像素投影反解，返回 (fixed, mask) 或 None。
+
+    拍屏页的淡黄水印不是笔画而是一条 64px 宽的实心斜带，亮度和纸面差不
+    多、只是 B 低 17（真值实测 I-B=(1,-4,-40)）；写死的淡黄先验减纸面是
+    (48,32,-40)，夹角 65°，按先验算出来的 α 只有 0.10，反解等于没解
+    （实测 left15 0.692→0.680，用户看到的就是“还是黄的”）。方向本身在框
+    里量得出来：拿首轮掩膜芯部估方向、分块中位估纸色，再沿方向把掩膜扩成
+    整片带，最后按投影整段扣掉——口径与 _project_light_watermark 一致，只
+    是纸色和方向都在框内估，不靠全图。
+
+    扩掩膜的门限取“掩膜外稳健噪声”与“芯部中位投影的 45%”里较小的那个：
+    只看噪声门会把框内代码文字的边缘也吞进来（实测掩膜从 6.6 万涨到 15
+    万像素，left15 只到 0.343）；加上后一条后是 6.6~8.8 万像素、left15
+    0.023。只处理用户框住的范围（外扩 8px 容差），带不出框。
+
+    方向与先验一致（夹角 < 23°）时返回 None：文档页的先验本来就对，旧的
+    α 反解已按它调好，不要抢。
+    """
+    height, width = rgb.shape[:2]
+    y0, y1, x0, x1 = box_pixels(box, width, height)
+    if y1 - y0 < 16 or x1 - x0 < 16:
+        return None
+    # 种子用粗尺度重检一次：默认半径按笔画取，实心带在那一尺度上只剩
+    # 边沿，种子的中位投影 1.0，扩区域时门限会被噪声拉低。粗尺度只在
+    # 这条分支里用，不影响普通框选的召回。
+    pad = 64
+    my0, my1 = max(0, y0 - pad), min(height, y1 + pad)
+    mx0, mx1 = max(0, x0 - pad), min(width, x1 + pad)
+    sub = rgb[my0:my1, mx0:mx1].astype(np.float32)
+
+    def probe(src):
+        """用一份检测结果当种子，量出掩膜芯部的方向；不可用返回 None。"""
+        if src is None or not src.found:
+            return None
+        m = np.zeros(sub.shape[:2], dtype=bool)
+        m[y0 - my0:y1 - my0, x0 - mx0:x1 - mx0] = src.mask[y0:y1, x0:x1]
+        if int(m.sum()) < 200:
+            return None
+        pp = _tile_paper(sub, _grow_mask(m, 2))
+        if pp is None:
+            return None
+        r = _watermark_ray(sub, m, pp, src.tint)
+        if r is None or float(np.linalg.norm(r)) < 8.0:
+            return None
+        return m, pp, r, src
+
+    # 粗尺度按细检测的色系再检一次；但框大一圈时细检测可能投成底色噪声
+    # （实测 +64 的框投“粉”），所以不带色系再投一次，取方向更强的那条：
+    # 真水印的方向幅度是几十，噪声只有个位数。
+    best = None
+    for cand in (detect_light_in_box(rgb, box, tint=det.tint, source="box",
+                                     sens=sens, radius_div=3),
+                 detect_light_in_box(rgb, box, source="box", sens=sens,
+                                     radius_div=3)):
+        got = probe(cand)
+        if got is not None and (best is None
+                                or float(np.linalg.norm(got[2]))
+                                > float(np.linalg.norm(best[2]))):
+            best = got
+    if best is None:
+        best = probe(det)
+    if best is None:
+        return None
+    seed, paper, ray, src = best
+    norm = float(np.linalg.norm(ray))
+    bg = (np.asarray(src.bg, dtype=np.float32) if src.bg is not None
+          else np.median(paper[seed], axis=0).astype(np.float32))
+    prior = (np.asarray(BOX_TINT_REFS.get(det.tint, LIGHT_REF), dtype=np.float32)
+             - bg)
+    pn = float(np.linalg.norm(prior))
+    if pn < 1.0:
+        return None
+    if float(np.dot(ray, prior)) / (norm * pn) >= 0.92:
+        return None
+    d = ray / norm
+    inside = np.zeros(sub.shape[:2], dtype=bool)
+    inside[max(0, y0 - my0 - 8):y1 - my0 + 8,
+           max(0, x0 - mx0 - 8):x1 - mx0 + 8] = True
+    mask = seed
+    for _ in range(3):
+        proj = np.einsum("ijk,k->ij", sub - paper, d)
+        away = ~_grow_mask(mask, 16)
+        vals = proj[away]
+        if vals.size < 100:
+            break
+        noise = 1.4826 * float(np.median(np.abs(vals - np.median(vals))))
+        limit = min(max(6.0, 4.0 * noise),
+                    0.45 * float(np.median(proj[mask])))
+        new = (proj > limit) & inside
+        if int(new.sum()) == 0 or float(new.mean()) > 0.35:
+            break
+        mask = new
+        paper = _tile_paper(sub, _grow_mask(mask, 2))
+        if paper is None:
+            return None
+    proj = np.einsum("ijk,k->ij", sub - paper, d)
+    cap = max(24.0, 1.6 * float(np.percentile(proj[mask], 99.0)))
+    p = np.clip(proj, 0.0, cap)
+    p[~_grow_mask(mask, 2)] = 0.0
+    out = sub - p[..., None] * d
+    # 护栏：扣得比原图暗太多说明纸色/方向估偏了，保留原值
+    src_luma = np.tensordot(sub, _LUMA_WEIGHTS, axes=([2], [0]))
+    fix_luma = np.tensordot(out, _LUMA_WEIGHTS, axes=([2], [0]))
+    bad = (p > 0) & (fix_luma < src_luma - 40.0)
+    out[bad] = sub[bad]
+    fixed = np.array(rgb, dtype=np.uint8, copy=True)
+    fixed[my0:my1, mx0:mx1] = np.rint(np.clip(out, 0, 255)).astype(np.uint8)
+    # 残留用同一把尺子量：沿同一条方向扣完还剩多少投影。在 fixed 上重跑
+    # detect_light_in_box 会把页面底色噪声当成残留（实测报 70~384%），
+    # 触发整框补图，left15 从 0.023 反弹到 0.31。
+    away = ~_grow_mask(mask, 16)
+    vals = proj[away]
+    noise = (1.4826 * float(np.median(np.abs(vals - np.median(vals))))
+             if vals.size >= 100 else 0.0)
+    left = np.einsum("ijk,k->ij", out - paper, d)
+    residual_crop = mask & (left > max(6.0, 4.0 * noise))
+    full = np.zeros((height, width), dtype=bool)
+    full[my0:my1, mx0:mx1] = mask
+    residual = np.zeros((height, width), dtype=bool)
+    residual[my0:my1, mx0:mx1] = residual_crop
+    return fixed, full, residual
+
+
+def undo_light_in_box(rgb, box, tint=None, ref=None, strength=1.0, sens=0.0,
+                      source="box"):
     """框内反解浅色水印。
 
     返回 (fixed, mask, residual)：fixed 是全图 uint8（只有框内动过），
@@ -2115,10 +2262,19 @@ def undo_light_in_box(rgb, box, tint=None, ref=None, strength=1.0, sens=0.0):
         return unchanged, empty, empty
     if (y1 - y0) * (x1 - x0) > height * width * 0.7:
         return unchanged, empty, empty
-    det = detect_light_in_box(rgb, box, tint=tint, sens=sens)
+    # source 要一路传：去趋势半径按来源取（用户框 1/3、网格 1/8），这里
+    # 重新检测时若丢掉 source，网格格子也会拿到用户框的半径，一键抠的
+    # 照片用例跟着变（实测 photo_yellow damage 0.032->0.165）。
+    det = detect_light_in_box(rgb, box, tint=tint, source=source, sens=sens)
     if not det.found:
         return unchanged, empty, empty
     name, mask = det.tint, det.mask
+    # 只给用户框：网格格子是自动切的，“整片区域”这个前提不成立（实测
+    # 用到格子上一键抠会把 photo_blue_sky damage 从 0 拉到 0.064）。
+    band = (_unblend_band(rgb, det, box, sens=sens)
+            if det.source == "box" else None)
+    if band is not None:
+        return band
     arr = rgb.astype(np.float32)
     crop = arr[y0:y1, x0:x1]
     sub = mask[y0:y1, x0:x1]
@@ -2163,7 +2319,8 @@ def undo_light_in_box(rgb, box, tint=None, ref=None, strength=1.0, sens=0.0):
     out[y0:y1, x0:x1] = np.clip(fixed_crop, 0, 255)
     fixed = np.rint(np.clip(out, 0, 255)).astype(np.uint8)
     # 反解后框内再检一次：还有多少没解掉（没检出就是空掩膜，不是 None）
-    res_det = detect_light_in_box(fixed, box, tint=name, sens=sens)
+    res_det = detect_light_in_box(fixed, box, tint=name, source=source,
+                                  sens=sens)
     residual = res_det.mask if res_det.mask is not None else empty
     return fixed, mask, residual
 
@@ -2216,7 +2373,7 @@ def reconstruct_light(arr, box, det=None, method="auto", allow_inpaint=True,
         return unchanged, "none", "不透明徽标，整块补已关"
     # 框内有浅色水印：先反解一次，再看残留决定
     fixed, mask2, residual = undo_light_in_box(arr, box, tint=det.tint,
-                                               sens=sens)
+                                               sens=sens, source=det.source)
     if not mask2.any():
         # 探时有、解时没了：水印已被自动抠处理掉，不硬补
         return unchanged, "none", "已由自动抠处理"
