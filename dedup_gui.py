@@ -5444,6 +5444,8 @@ class WatermarkPage(ToolPage):
         saved = self.settings.get("wm_boxes") or []
         self.boxes = [tuple(float(v) for v in b) for b in saved
                       if isinstance(b, (list, tuple)) and len(b) == 4]
+        # 自动预填的残留框只对当前这张有意义：换照片时要清掉
+        self._auto_boxes = False
         self._drag = None
         self._thumb_rect = None
         self._warm_started = False
@@ -5673,7 +5675,8 @@ class WatermarkPage(ToolPage):
     def _update_box_hint(self):
         n = len(self.boxes)
         self.box_hint.configure(
-            text=(f"区域：{n} 个（每个水印拖一个框，可以多个）"
+            text=(f"区域：{n} 个（每个水印拖一个框，可以多个；"
+                  "一键抠时会一并整块补掉）"
                   if n else "区域：0 个（在右边预览上直接拖框，或点上面的预设）"))
 
     def _add_from_fields(self):
@@ -5682,12 +5685,14 @@ class WatermarkPage(ToolPage):
             self.app.toast("区域太小了，宽高至少 1%", "warn")
             return
         self.boxes.append(box)
+        self._auto_boxes = False      # 用户自己动手了，这组框变成“他的”
         self._remember_boxes()
         self._update_box_hint()
         self._redraw()
 
     def _clear_boxes(self):
         self.boxes = []
+        self._auto_boxes = False
         self._remember_boxes()
         self._update_box_hint()
         self._redraw()
@@ -5770,6 +5775,7 @@ class WatermarkPage(ToolPage):
         box = self._canvas_to_box(start[0], start[1], event.x, event.y)
         if box and (box[2] - box[0]) * (box[3] - box[1]) > 0.0004:
             self.boxes.append(box)
+            self._auto_boxes = False      # 用户自己动手了，这组框变成“他的”
             self._remember_boxes()
             self._update_box_hint()
         self._redraw()
@@ -5792,6 +5798,11 @@ class WatermarkPage(ToolPage):
             return
         self.path_var.set(os.path.normpath(chosen))
         self.settings["wm_photo"] = self.path_var.get()
+        if getattr(self, "_auto_boxes", False):
+            # 上一张自动框出的残留跟这张无关，别留在预览上
+            self.boxes = []
+            self._auto_boxes = False
+            self._update_box_hint()
         try:
             save_settings(self.settings)
         except Exception:
@@ -5998,7 +6009,10 @@ class WatermarkPage(ToolPage):
                         photos, out_dir=out_dir, cancel=cancel,
                         on_progress=prog, subdir=subdir,
                         boxes=list(self.boxes) or None, method=method,
-                        strip_gps=bool(self.sw_gps.value), learn=learn)
+                        strip_gps=bool(self.sw_gps.value), learn=learn,
+                        # 单张连点两次就要重算：输出已存在就跳过的话，用户
+                        # 看到的还是上一版（旧参数/旧代码）的结果
+                        overwrite=len(photos) == 1)
             except Exception as exc:
                 result = {"done": 0, "skipped": 0, "total": total,
                           "failed": [(str(exc), str(exc))]}
@@ -6055,7 +6069,8 @@ class WatermarkPage(ToolPage):
                 result = wmark.batch_remove_light_boxes(
                     photos, boxes, out_dir=out_dir, cancel=cancel,
                     on_progress=prog, subdir=subdir,
-                    strip_gps=bool(self.sw_gps.value))
+                    strip_gps=bool(self.sw_gps.value),
+                    overwrite=len(photos) == 1)
             except Exception as exc:
                 result = {"done": 0, "skipped": 0, "total": total,
                           "failed": [(str(exc), str(exc))]}
@@ -6180,6 +6195,18 @@ class WatermarkPage(ToolPage):
                 self.app.log(f"去水印[{status}] {os.path.basename(path)}：{detail}",
                              "warn")
                 shown += 1
+        # 解不干净时，把已经算好的残留块直接预填成框：全局路径解不动压在字
+        # 上的笔画，框内重建可以；用户不用再自己找、自己拖。
+        photos = self._photos_cache or []
+        got = (result.get("leftover") or {}).get(str(photos[0])) if photos else None
+        if got and not self.boxes:
+            self.boxes = [tuple(float(v) for v in b) for b in got]
+            self._auto_boxes = True
+            self._update_box_hint()
+            self._redraw()
+            parts.append(f"已框出 {len(self.boxes)} 处残留")
+            self.app.log(f"已把 {len(self.boxes)} 处残留框在预览上，"
+                         "点「一键抠浅色水印」在框内整块补掉", "info")
         text = " · ".join(parts)
         self._paint_status(f"{text} → {where}")
         self.app.log(f"去水印{text}，输出：{where}",

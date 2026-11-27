@@ -305,6 +305,78 @@ class TestSelfCheckGuard(unittest.TestCase):
         self.assertEqual(note, "")
 
 
+class TestInkFidelityGuard(unittest.TestCase):
+    """内容保真：字和纸的对比度掉太多就回退。
+
+    α 场实验那种失败里，字的像素一个没动、改动全在纸面上：偏色量没变差，
+    damage 只看掩膜外，_self_check 也量不到——只有“字还看不看得清”会垮。
+    """
+
+    def _page(self):
+        clean = bench._doc(seed=3)
+        arr, mask = bench._stamp(clean, "2023/12/24", 0.30, (252, 248, 196),
+                                 [(120, 300), (420, 700)], size=58)
+        return clean, arr, mask
+
+    def test_paper_darkening_is_caught(self):
+        _clean, arr, mask = self._page()
+        ink, paper, base = W._ink_guard(W._luma_chroma(arr)[0], mask)
+        self.assertIsNotNone(ink, "文档页上应该量得出深色笔画")
+        # 字不动、只把纸压暗 30 级——正是“解水印顺手把人家的字磨软”
+        dark = arr.astype(np.float32)
+        dark[paper] -= 30.0
+        dark = np.clip(dark, 0, 255).astype(np.uint8)
+        after = W._ink_contrast(W._luma_chroma(dark)[0], ink, paper)
+        self.assertGreater(base - after, W._INK_LEVELS)
+        self.assertTrue(W._ink_soft(base, after))
+        self.assertGreater(W._ink_lost(base, after), 0.1)
+
+    def test_untouched_page_keeps_contrast(self):
+        _clean, arr, mask = self._page()
+        ink, paper, base = W._ink_guard(W._luma_chroma(arr)[0], mask)
+        self.assertIsNotNone(ink)
+        same = W._ink_contrast(W._luma_chroma(arr)[0], ink, paper)
+        self.assertAlmostEqual(same, base, places=3)
+        self.assertEqual(W._ink_lost(base, same), 0.0)
+
+    def test_blank_page_has_nothing_to_measure(self):
+        blank = np.full((240, 320, 3), 246, dtype=np.uint8)
+        mask = np.zeros((240, 320), dtype=bool)
+        mask[100:130, 120:200] = True
+        self.assertEqual(W._ink_guard(W._luma_chroma(blank)[0], mask),
+                         (None, None, 0.0))
+        # 干净纸面上连掩膜都没有，也不该量出东西
+        self.assertEqual(W._ink_guard(W._luma_chroma(blank)[0],
+                                      np.zeros((240, 320), dtype=bool)),
+                         (None, None, 0.0))
+
+    def test_pipeline_rolls_back_instead_of_softening_text(self):
+        _clean, arr, mask = self._page()
+
+        def muddy(fixed, source, mask_, *args, **kwargs):
+            """模拟“把纸面整片压暗”的一步（α 场实验那个副作用）。"""
+            luma = W._luma_chroma(fixed)[0]
+            paper = (W._grow_mask(np.asarray(mask_, dtype=bool), 24)
+                     & ~(luma < W._INK_DARK))
+            out = np.array(fixed, dtype=np.float32, copy=True)
+            out[paper] -= 30.0
+            return np.clip(out, 0, 255).astype(np.uint8)
+
+        # 退掉铺纸色也救不回来（这一步在最后）：必须整张回退
+        with mock.patch.object(W, "_deyellow_text", muddy):
+            out, status = W.clean_light_watermark(arr)
+        self.assertEqual(status.status, "unchanged", status.detail)
+        self.assertIn("对比度", status.detail)
+        self.assertIn("已回退", status.detail)
+        self.assertTrue(np.array_equal(out, arr), "磨软的结果绝不能落盘")
+
+    def test_normal_page_is_not_blocked(self):
+        _clean, arr, mask = self._page()
+        out, status = W.clean_light_watermark(arr)
+        self.assertEqual(status.status, "clean", status.detail)
+        self.assertFalse(np.array_equal(out, arr))
+
+
 class TestRecompressDiagnostic(unittest.TestCase):
     """重编码：只做诊断（去块替换实测让人均覆盖降 4 个点，已撤回）。"""
 

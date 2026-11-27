@@ -1464,6 +1464,149 @@ def undo_light_watermark(rgb: np.ndarray, strength: float = 1.0,
     return arr.astype(np.uint8)
 
 
+def _tile_paper(arr: np.ndarray, unknown: np.ndarray, tile: int = 48):
+    """分块取“水印外像素”的中位色当局部纸色 B̂。
+
+    为什么不用 _local_paper 的半径 12 盒滤波：拍屏大字水印的笔画十几像素宽，
+    半径 12 的窗口落到笔画芯里可能一个已知像素都没有（实测 0.2% 的掩膜像素），
+    退回全图中位色时，整页的暗角/色偏就被抹成一个值；而这个值一旦比真实纸面
+    暖，投影就会把纸也当成水印扣掉。分块中位在“这一块纸是什么颜色”这个尺度
+    上是稳健的，块内被水印盖满时再从相邻块借。
+
+    只给“方向投影”用，不参与逐像素 α 反解；块不用太大——48 px 已经比纸面
+    的渐变尺度细。
+    """
+    height, width = arr.shape[:2]
+    known = ~np.asarray(unknown, dtype=bool)
+    if int(known.sum()) < 64:
+        return None
+    rows = -(-height // tile)
+    cols = -(-width // tile)
+    tiles = np.zeros((rows, cols, 3), dtype=np.float32)
+    good = np.zeros((rows, cols), dtype=bool)
+    for ty in range(rows):
+        y0, y1 = ty * tile, min(height, (ty + 1) * tile)
+        for tx in range(cols):
+            x0, x1 = tx * tile, min(width, (tx + 1) * tile)
+            sel = known[y0:y1, x0:x1]
+            if int(sel.sum()) < 24:
+                continue
+            tiles[ty, tx] = np.median(arr[y0:y1, x0:x1][sel], axis=0)
+            good[ty, tx] = True
+    if not good.any():
+        return None
+    # 整块被水印盖满：先记空，循环用“已知邻居的均值”补，纸色是平滑量
+    fill = np.median(tiles[good], axis=0)
+    while not good.all():
+        acc = np.zeros_like(tiles)
+        cnt = np.zeros((rows, cols), dtype=np.float32)
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            ys = slice(max(0, dy), rows + min(0, dy))
+            xs = slice(max(0, dx), cols + min(0, dx))
+            yd = slice(max(0, -dy), rows + min(0, -dy))
+            xd = slice(max(0, -dx), cols + min(0, -dx))
+            acc[yd, xd] += tiles[ys, xs] * good[ys, xs][..., None]
+            cnt[yd, xd] += good[ys, xs]
+        add = ~good & (cnt > 0)
+        if not add.any():
+            break
+        tiles[add] = acc[add] / cnt[add][:, None]
+        good |= add
+    tiles[~good] = fill
+    paper = np.empty((height, width, 3), dtype=np.float32)
+    for ty in range(rows):
+        y0, y1 = ty * tile, min(height, (ty + 1) * tile)
+        row = np.repeat(tiles[ty][None, :, :], y1 - y0, axis=0)
+        paper[y0:y1] = np.repeat(row, tile, axis=1)[:, :width]
+    return paper
+
+
+def _watermark_ray(arr: np.ndarray, mask: np.ndarray, paper: np.ndarray,
+                   tint: str):
+    """从掩膜芯部自己估水印方向 I-B̂（水印色在单张图上的实际走向）。
+
+    固定参考色 TINT_REFS 只是“淡黄”的一个先验。拍屏这例真值是
+    I-B=(1,-4,-40)、固定参考色减纸面是 (49,33,-39)，夹角 58.7°——按先验
+    反解会把 R/G 抬上去、B 扣过头，颜色反而偏。方向是图里量得出来的：拿
+    掩膜里黄度最高的那一撮芯部像素，中位 (I-B̂) 就是水印方向。
+
+    只取黄度上四分位，纸面噪点和抗锯齿边（黄度低）不参与，方向不受稀释。
+    """
+    keep = np.asarray(mask, dtype=bool)
+    core = keep & ~_grow_mask(~keep, 2)
+    if int(core.sum()) < 50:
+        core = keep
+    score = _tint_score(arr, tint)
+    vals = score[core]
+    if vals.size < 50:
+        return None
+    thr = float(np.percentile(vals, 70.0))
+    sel = core & (score >= thr)
+    if int(sel.sum()) < 30:
+        return None
+    return np.median((arr - paper)[sel], axis=0).astype(np.float32)
+
+
+def _project_light_watermark(rgb: np.ndarray, tint: str, ref=None,
+                             mask=None) -> np.ndarray:
+    """沿水印真实方向逐像素扣色：out = I - ((I-B̂)·d̂)·d̂。
+
+    半透明水印满足 I = (1-α)B + αW，所以 I-B 一定沿着 W-B。只要方向 d 和
+    局部纸色 B̂ 是对的，把 (I-B̂) 在 d 上的分量整段扣掉就回到纸色——不需要
+    把 α 和 W 分开估。逐像素投影天然按每个像素自己的覆盖率走：弱覆盖像素
+    扣得少，不会被一个“区域 α”按满覆盖压暗（实测区域中位 0.33 套到弱像素
+    上，纸面被压暗 19 级）；纸面像素的 (I-B̂) 几乎垂直于 d，扣完不动。
+
+    方向估不出来（掩膜太小、黄度全平）、与固定参考色一致（旧路径本来
+    就对，实测文档页按投影走解冷会升）或完全对不上（多半是误检）时，
+    一律退回旧的反解路径，不会比原来更差。
+    """
+    if mask is None or not np.asarray(mask, dtype=bool).any():
+        return np.array(rgb, dtype=np.uint8, copy=True)
+    keep = np.asarray(mask, dtype=bool)
+    arr = rgb.astype(np.float32)
+    unknown = _grow_mask(keep, 2)
+    paper = _tile_paper(arr, unknown)
+    if paper is None:
+        return undo_light_watermark(rgb, tint=tint, ref=ref, mask=mask)
+    paper_med = np.median(paper[keep], axis=0).astype(np.float32)
+    base = (np.asarray(ref, dtype=np.float32) if ref is not None
+            else np.asarray(TINT_REFS.get(tint, LIGHT_REF), dtype=np.float32))
+    fallback = base - paper_med
+    ray = _watermark_ray(arr, keep, paper, tint)
+    denom = float(np.linalg.norm(ray) * np.linalg.norm(fallback)) \
+        if ray is not None else 0.0
+    if denom <= 0.0:
+        return undo_light_watermark(rgb, tint=tint, ref=ref, mask=mask)
+    cos = float(np.dot(ray, fallback) / denom)
+    # 方向与先验一致（相差 < 23°）或完全对不上：都退回旧路径。旧路径在
+    # “先验本来就是对”的文档页上已经调好（实测 doc 样本按投影走会让解冷
+    # 从 0.12 升到 0.21）；只有“先验明显错了、而图里量出来的方向可信”
+    # 这一段（拍屏页实测夹角 58.7°）才用投影。
+    if cos >= 0.92 or cos < 0.25:
+        return undo_light_watermark(rgb, tint=tint, ref=ref, mask=mask)
+    if float(np.linalg.norm(ray)) < 8.0:
+        return undo_light_watermark(rgb, tint=tint, ref=ref, mask=mask)
+    norm = float(np.linalg.norm(ray))
+    if norm < 8.0:
+        return undo_light_watermark(rgb, tint=tint, ref=ref, mask=mask)
+    d = ray / norm
+    dev = arr - paper
+    proj = np.einsum("ijk,k->ij", dev, d)
+    # 封顶：局部纸色估错（掩膜外沿、纸色突变）时不让单个像素扣出一大口
+    cap = max(24.0, 1.6 * float(np.percentile(proj[keep], 99.0)))
+    proj = np.clip(proj, 0.0, cap)
+    proj[~unknown] = 0.0
+    out = arr - proj[..., None] * d
+    np.clip(out, 0, 255, out=out)
+    # 护栏：别把像素扣得比原图暗太多（纸色/方向估偏时）
+    src_luma = np.tensordot(arr, _LUMA_WEIGHTS, axes=([2], [0]))
+    fixed_luma = np.tensordot(out, _LUMA_WEIGHTS, axes=([2], [0]))
+    too_dark = (proj > 0) & (fixed_luma < src_luma - 40.0)
+    out[too_dark] = arr[too_dark]
+    return out.astype(np.uint8)
+
+
 def _box_blur_known(arr: np.ndarray, known: np.ndarray, radius: int):
     """只对已知像素做归一化盒滤波（积分图实现），得到“周围背景”。"""
     if arr.ndim == 2:
@@ -1550,41 +1693,6 @@ def _flatten_background(fixed: np.ndarray, mask: np.ndarray) -> np.ndarray:
             & (count > 0))
     out = fixed.astype(np.float32)
     out[flat] = background[flat]
-    np.clip(out, 0, 255, out=out)
-    return out.astype(np.uint8)
-
-
-def _restore_paper(fixed: np.ndarray, source: np.ndarray, mask: np.ndarray,
-                   radius: int = 12) -> np.ndarray:
-    """水印底下就是纸的像素，铺回局部纸色。
-
-    反解只按颜色解，笔画的“半透明叠层”还带着一层亮度差：拍屏代码页上
-    黄字被解成一道灰影，字没了、印子还在，用户看到的就是“没弄干净”。
-    判据是“水印底下本来是什么”：拿水印外一圈估出局部纸色 B̂，原图亮度
-    与 B̂ 相差 24 级以内，说明笔画底下本来就只有纸（或淡色底），铺回 B̂
-    就是正确答案；比纸暗 24 级以上的（正文、表格线、深色图）保留反解
-    结果，一个像素都不重铺。
-
-    铺纸色会把纸纹一起抹平，所以只在“本来就没解干净”时调用（见
-    _clean_light_core 里的残留门）：已经解干净的图一个像素都不动。
-    """
-    if mask is None or not mask.any():
-        return fixed
-    keep = np.asarray(mask, dtype=bool)
-    src = source.astype(np.float32)
-    src_paper = _local_paper(src, _grow_mask(keep, 2), radius)
-    if src_paper is None:
-        return fixed
-    paper, count = src_paper
-    src_luma = np.tensordot(src, _LUMA_WEIGHTS, axes=([2], [0]))
-    bg_luma = np.tensordot(paper, _LUMA_WEIGHTS, axes=([2], [0]))
-    out = fixed.astype(np.float32)
-    fill = (keep & (count > 0)
-            & (np.abs(src_luma - bg_luma) <= 24.0)
-            & (np.abs(out - paper).max(axis=2) > 2.0))
-    if not fill.any():
-        return fixed
-    out[fill] = paper[fill]
     np.clip(out, 0, 255, out=out)
     return out.astype(np.uint8)
 
@@ -1780,6 +1888,9 @@ class LightStatus:
 
     status: str  # "clean" | "partial" | "unchanged" | "rejected"
     detail: str = ""
+    # partial 时剩下的可见黄斑（归一化 x0, y0, x1, y1）：界面直接预填成框，
+    # 用户点「框选去浅色」就能在框内重建——全局路径解不动压在字上的笔画。
+    boxes: list = field(default_factory=list)
 
 
 def detect_light_in_box(rgb, box, tint=None, source="box", sens=0.0):
@@ -2395,6 +2506,64 @@ def _self_check(before: np.ndarray, after: np.ndarray, mask: np.ndarray,
     return np.array(before, dtype=np.uint8, copy=True), False, note
 
 
+# 内容保真护栏：字和纸的亮度差在动手前后还剩多少。
+# 压暗纸面这类失败在别的护栏里都看不见：字的像素一个没动、改动全在纸面上，
+# damage 只看掩膜外，_self_check 只看偏色，_negligible_change 只看“改了没”。
+_INK_DARK = 145.0     # 和 _near_dark 同一把尺子：低于此算字，高于此算纸
+_INK_KEEP = 0.85      # 字与纸的对比度掉超过一成五，就是把人家的字磨软了
+_INK_LEVELS = 12.0    # 或者绝对值掉过十级（深字浅纸的页，三成相对掉幅才十几级）
+
+
+def _ink_contrast(luma: np.ndarray, ink: np.ndarray, paper: np.ndarray) -> float:
+    """同一块地方里“纸有多亮、字有多黑”的差：纸取 p75，字取 p10。
+
+    不用梯度：16 MP 的 JPEG 纸面上，压缩噪点的梯度能和中等字重打平，p90 被
+    噪声拖跑；亮度差只有两个数，且正好是眼睛看的“字还清不清楚”。
+    纸取“字旁边”而不是紧贴的抗锯齿边：AA 像素是被涂过的，不亮不黑，
+    拿它当纸会把真实掉幅抹掉（实测纸压暗 30 级，量出来只掉 0.7）。
+    """
+    return (float(np.percentile(luma[paper], 75))
+            - float(np.percentile(luma[ink], 10)))
+
+
+def _ink_guard(luma: np.ndarray, mask: np.ndarray):
+    """掩膜周围的字与纸：返回 (字选区, 纸选区, 处理前对比度)。
+
+    选区 = 掩膜外扩 24 px（字紧贴着水印、被水印盖住都算）里的深色像素
+    （<145，与 _near_dark 同一把尺子）和同一带的非深色像素。没有可量的
+    深色笔画（白纸、糊图、字本来就淡）时返回 (None, None, 0.0)——量不出
+    就不该拦。
+    """
+    keep = np.asarray(mask, dtype=bool)
+    if not keep.any():
+        return None, None, 0.0
+    band = _grow_mask(keep, 24)
+    ink = band & (luma < _INK_DARK)
+    paper = band & ~ink
+    if int(ink.sum()) < 200 or int(paper.sum()) < 200:
+        return None, None, 0.0
+    base = _ink_contrast(luma, ink, paper)
+    if base < 24.0:
+        return None, None, 0.0     # 字本来就淡（浅灰小字/糊图），量不准
+    return ink, paper, base
+
+
+def _ink_lost(before: float, after: float) -> float:
+    """对比度掉了多少（比例），只用于写人话。"""
+    if before <= 0.0:
+        return 0.0
+    return 1.0 - after / before
+
+
+def _ink_soft(before: float, after: float) -> bool:
+    """这次动手把字磨软了没有：比例过一成半，或绝对值掉过十级。
+
+    两道门缺一不可：深字亮纸的页面对比度本来就有两百多级，三成相对掉幅
+    才十几级（不该拦）；拍屏页字纸只差六十级，掉十级就已经一眼看得出。
+    """
+    return after < before * _INK_KEEP or before - after > _INK_LEVELS
+
+
 def _csv_cell(text) -> str:
     text = str(text)
     if any(c in text for c in ',"\n'):
@@ -2745,13 +2914,19 @@ def _clean_light_core(rgb: np.ndarray, sens: float = 0.0):
     # B̂ 拉向水印、α 系统性偏小。ref 按收紧后的掩膜估——拿肥掩膜估会把
     # 一片弱像素算进“最亮那撮”，水印色被洗淡、解不干净。
     ref = _choose_tint_ref(rgb, mask, tint)
-    first = undo_light_watermark(rgb, tint=tint, ref=ref, mask=mask)
+    # 沿水印自身的方向逐像素投影（见 _project_light_watermark）：固定参考色
+    # 只是一个先验，拍屏页上它和真实方向差 58.7°，按先验反解会把颜色推偏；
+    # 方向从这张图的笔画里量，纸色用分块中位，弱覆盖像素不会被按满 α 压暗。
+    first = _project_light_watermark(rgb, tint=tint, ref=ref, mask=mask)
     first = _flatten_background(first, mask)
     # 反解只解颜色，拍屏这类图上还会留一层看得见的灰印子：只有“笔画
     # 像素仍明显偏黄”超过四分之一时才铺纸色。已经解干净的图不进这条路
     # （铺纸色会把纸纹一起抹平，合成样本上误差反而上升）。
-    if (_left_residual_share(rgb, first, mask) or 0.0) > 0.25:
-        first = _restore_paper(first, rgb, mask)
+    # 铺纸色（原 _restore_paper）不再调用：拍屏样本真值 left15 0.218→0.216，
+    # 等于没动，掩膜外却多改 1.2 万像素（damage 涨三成）；文档样本也没靠它
+    # 救回——它只是把“没解净”换成“纸纹被抹平”。下面的字对比度护栏仍留着
+    # flat 这条退路，将来真找到只在“字被磨软”时生效的铺法再接回来。
+    flat = None
     # 压在文字上的笔画：不反解（会把字压黑），只中和那层黄（见 _deyellow_text）
     first = _deyellow_text(first, rgb, mask, stats=stats)
     # 像素级自检：同一把尺子量输入和输出的残留，解完更差就整张退回原像素
@@ -2785,19 +2960,141 @@ def _clean_light_core(rgb: np.ndarray, sens: float = 0.0):
     if _negligible_change(rgb, first):
         return (np.array(rgb, dtype=np.uint8, copy=True),
                 LightStatus("unchanged", "未找到浅色水印"))
+    # 内容保真护栏：字还在不在。压暗纸面、把笔画磨软这类失败既不改偏色
+    # 也不算 damage（改动全在掩膜里），_self_check 也看不见：只能量字与纸
+    # 的亮度差还剩多少。
+    ink, paper, edge0 = _ink_guard(stats[0], mask)
+    if ink is not None:
+        after = _ink_contrast(_luma_chroma(first)[0], ink, paper)
+        if _ink_soft(edge0, after):
+            # 最可能压暗纸面的是铺纸色：先退到它之前重来一次，能救回
+            # 画面就别整张回退（反解本身通常是无害的）。
+            alt = (None if flat is None else
+                   _deyellow_text(np.array(flat, copy=True), rgb, mask,
+                                  stats=stats))
+            if alt is not None:
+                alt_c = _ink_contrast(_luma_chroma(alt)[0], ink, paper)
+                if not _ink_soft(edge0, alt_c):
+                    first, after = alt, alt_c
+                    checked += "（铺纸色会把字磨软，已放弃）"
+            if _ink_soft(edge0, after):
+                return (np.array(rgb, dtype=np.uint8, copy=True),
+                        LightStatus("unchanged",
+                                    f"{tint}色水印检出，但深色笔画对比度会掉 "
+                                    f"{edge0 - after:.0f} 级"
+                                    f"（{_ink_lost(edge0, after):.0%}），"
+                                    "已回退"))
     # 状态诚实：解完还留着“一眼看得见”的黄就报 partial，别报 clean。
     # 均值看不出来（大片解干净的区域会把残留稀释，解过头的反向偏差又能
     # 抵消），所以统一按“掩膜内黄度残留 >15 的像素占比”——拍屏代码页
     # 实测 0.75 时旧代码照样报 clean，用户看到的就是“点了没效果”。
     left = _left_residual_share(rgb, first, mask)
-    if left is not None and left > 0.45:
+    # 线原来定在 0.45，正好压在拍屏样本的 0.4491 上面一格：它照样报 clean、
+    # 也不给残留框，用户看到的就是“说清干净了、可黄还在”。文档样本实测
+    # 0.15（肉眼已经看不出），把线放在两者之间，让“一半笔画还黄”如实报脏。
+    if left is not None and left > 0.35:
+        boxes = _residual_boxes(rgb, first, mask)
+        # 框内重建（有框时一键抠也走 allow_inpaint）才能补掉压在字上的笔画；
+        # 「框选去浅色」只反解、不补图，这里不能指向它
+        hint = (f"已在预览上框好 {len(boxes)} 处残留，点「一键抠浅色水印」"
+                "在框内整块补掉" if boxes else "可试框选去浅色/高质量")
         return first, LightStatus(
             "partial",
-            f"{tint}色水印已反解，但 {left:.0%} 的笔画像素仍明显偏黄"
-            "（可试框选去浅色/高质量）")
+            f"{tint}色水印已反解，但 {left:.0%} 的笔画像素仍明显偏黄；{hint}",
+            boxes=boxes)
     if recompress:
         checked += "（输入有二次压缩痕迹，边缘笔画可能偏细）"
     return first, LightStatus("clean", f"{tint}色水印已反解{checked}")
+
+
+def _residual_boxes(before: np.ndarray, after: np.ndarray,
+                    mask: np.ndarray, limit: int = 8) -> list:
+    """处理后还“一眼看得见”的黄斑，聚成几块、换算成归一化框。
+
+    partial 之后用户最想知道“哪块没干净”，而这几块恰好是框内重建能补的地方
+    （全局反解解不动压在文字上的笔画，框内可以整块补）。
+
+    连通块在粗网格上做（长边/200 一格，12 MP 约 20 px）：水印笔画本来就连成
+    条，格粗一点不影响“几处、在哪”，却省掉逐像素泛洪的开销。
+    """
+    keep = np.asarray(mask, dtype=bool)
+    if not keep.any():
+        return []
+    height, width = keep.shape
+    ring = _grow_mask(keep, 12) & ~_grow_mask(keep, 8)
+    if not ring.any():
+        return []
+
+    def yellow(img):
+        a = img.astype(np.int16)
+        return (a[..., 0] + a[..., 1] - 2 * a[..., 2]).astype(np.float32)
+
+    base = float(np.median(yellow(before)[ring]))
+    hot = keep & (yellow(after) - base > 15.0)
+    if int(hot.sum()) < 60:
+        return []
+    cell = max(8, int(round(max(height, width) / 200.0)))
+    rows, cols = -(-height // cell), -(-width // cell)
+    padded = np.zeros((rows * cell, cols * cell), dtype=bool)
+    padded[:height, :width] = hot
+    grid = padded.reshape(rows, cell, cols, cell).any(axis=(1, 3))
+    seen = np.zeros_like(grid)
+    raw = []
+    for y0, x0 in zip(*np.nonzero(grid)):
+        if seen[y0, x0]:
+            continue
+        seen[y0, x0] = True
+        stack, cells = [(y0, x0)], []
+        while stack:
+            y, x = stack.pop()
+            cells.append((y, x))
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    ny, nx = y + dy, x + dx
+                    if (0 <= ny < rows and 0 <= nx < cols and grid[ny, nx]
+                            and not seen[ny, nx]):
+                        seen[ny, nx] = True
+                        stack.append((ny, nx))
+        if len(cells) < 2:
+            continue
+        ys = [c[0] for c in cells]
+        xs = [c[1] for c in cells]
+        pad = cell * 2
+        raw.append((min(xs) * cell - pad, min(ys) * cell - pad,
+                    (max(xs) + 1) * cell + pad, (max(ys) + 1) * cell + pad))
+    raw.sort(key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
+    # 靠得近的残留块并成一个框：同一道笔画被文字切断时，几段分开框住既多
+    # 又碎，用户要一个个点；并框后的区域正好是那道笔画（实测覆盖从 50%
+    # 升到 90% 以上）。
+    gap = max(cell * 3, int(max(height, width) * 0.02))
+    merged = True
+    while merged:
+        merged = False
+        for i in range(len(raw)):
+            for j in range(i + 1, len(raw)):
+                a, b = raw[i], raw[j]
+                if (a[0] - gap < b[2] and b[0] - gap < a[2]
+                        and a[1] - gap < b[3] and b[1] - gap < a[3]):
+                    raw[i] = (min(a[0], b[0]), min(a[1], b[1]),
+                              max(a[2], b[2]), max(a[3], b[3]))
+                    del raw[j]
+                    merged = True
+                    break
+            if merged:
+                break
+    out = []
+    for x0, y0, x1, y1 in raw:
+        a0, b0 = max(0.0, x0 / width), max(0.0, y0 / height)
+        a1, b1 = min(1.0, x1 / width), min(1.0, y1 / height)
+        # 细条/边角上的零星几点不框：拖出来是个没用的窀框，重建也无从下手
+        if (a1 - a0 < 0.015 or b1 - b0 < 0.015
+                or (a1 - a0) * (b1 - b0) < 0.002):
+            continue
+        out.append((round(float(a0), 4), round(float(b0), 4),
+                    round(float(a1), 4), round(float(b1), 4)))
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _left_residual_share(before: np.ndarray, after: np.ndarray,
@@ -2985,9 +3282,10 @@ def remove_light_file(src, dst=None, quality: int = 95, boxes=None,
     elif auto.status == "partial":
         # 自动抠已报 partial（处理后仍有残留）：如实报 partial，不降级成
         # unchanged，也不升成 clean；文件流的校验随后会再补一句。
+        # 残留框一并传出去：界面拿它在预览上预填框。
         notes = ([auto.detail] if auto.detail else []) + box_notes
         detail = "；".join(notes) if notes else "水印未除净"
-        base = LightStatus("partial", detail)
+        base = LightStatus("partial", detail, boxes=auto.boxes)
     elif cleaned:
         # 框被拒但水印已被自动抠清掉：结论仍是 clean，拒的框只记一句
         notes = ([auto.detail]
@@ -3018,12 +3316,14 @@ def batch_remove_light(paths, out_dir=None, quality: int = 95, cancel=None,
                        sens: float = 0.0, template=None,
                        template_path=None,
                        learn: bool = False, learn_limit: int = 8,
-                       report=None) -> dict:
+                       report=None, overwrite: bool = False) -> dict:
     """批量自动抠浅色水印；返回格式与 batch_remove 一致，再加逐张状态。
 
     results 是 [(原路径, 状态, 一句人话)]，供界面逐张报“干净 / 残留 /
     未找到 / 拒绝”；clean/partial/unchanged/rejected 是各状态的张数。
-    strip_gps 透传给 remove_light_file。
+    strip_gps 透传给 remove_light_file。overwrite=True 时连已有输出也重做：
+    界面上单张连点两次，第二次必须真的再算一遍，否则用户看到的是上一版
+    （旧参数、旧版本）的结果；批量续跑仍默认跳过。
 
     跨图模板：learn=True 时先拿前 learn_limit 张学一个模板（学不出就是
     None，整批退回逐张检测），之后每张按模板反解、省掉检测；也可以直接把
@@ -3044,6 +3344,7 @@ def batch_remove_light(paths, out_dir=None, quality: int = 95, cancel=None,
     done = skipped = 0
     failed = []
     results = []
+    leftover = {}
     counts = {"clean": 0, "partial": 0, "unchanged": 0, "rejected": 0}
     total = len(paths)
     for index, path in enumerate(paths, 1):
@@ -3052,7 +3353,7 @@ def batch_remove_light(paths, out_dir=None, quality: int = 95, cancel=None,
         try:
             target = output_path(path, target_dir(path, out_dir, subdir),
                                  unique=False)
-            if target.exists():
+            if target.exists() and not overwrite:
                 skipped += 1
             else:
                 _, status = remove_light_file(path, target, quality,
@@ -3060,6 +3361,9 @@ def batch_remove_light(paths, out_dir=None, quality: int = 95, cancel=None,
                                               strip_gps=strip_gps,
                                               sens=sens, template=template)
                 results.append((str(path), status.status, status.detail))
+                if status.boxes:
+                    # 解不干净的残留块：给界面预填成框，用户不用自己猜框哪
+                    leftover[str(path)] = [list(b) for b in status.boxes]
                 counts[status.status] += 1
                 done += 1
         except Exception as exc:
@@ -3068,6 +3372,7 @@ def batch_remove_light(paths, out_dir=None, quality: int = 95, cancel=None,
             on_progress(index, total, str(path))
     result = {"done": done, "failed": failed, "skipped": skipped,
               "total": total, "results": results, **counts,
+              "leftover": leftover,
               "template_share": float(template.share) if template else 0.0,
               "template_box": tuple(template.box) if template else None}
     if report:
@@ -3079,7 +3384,8 @@ def batch_remove_light_boxes(paths, boxes, out_dir=None, quality: int = 95,
                             cancel=None, on_progress=None,
                             subdir: bool = False,
                             strip_gps: bool = False,
-                            sens: float = 0.0) -> dict:
+                            sens: float = 0.0,
+                            overwrite: bool = False) -> dict:
     """批量框选去浅色水印：只在用户框里做浅色反解，不跑自动检测，不整块补图。
 
     每个框走 reconstruct_light（allow_inpaint=False）：先反解，残留小补；
@@ -3101,7 +3407,7 @@ def batch_remove_light_boxes(paths, boxes, out_dir=None, quality: int = 95,
         try:
             target = output_path(path, target_dir(path, out_dir, subdir),
                                  unique=False)
-            if target.exists():
+            if target.exists() and not overwrite:
                 skipped += 1
             else:
                 arr, alpha, meta = _open_for_edit(path)
