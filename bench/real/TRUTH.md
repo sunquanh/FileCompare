@@ -31,6 +31,12 @@
 | `real_doc_xlsx` | doc | `manual-mask`（缺省） | 检测初稿 + 人工补漏/删多余 |
 | `clean_photo_01..03` | photo（无水印） | `empty` | 空掩膜，只用于探测假阳性（`fp` 必须为 0） |
 
+`real_screen_ide` 会多跑一行 `real_screen_ide:box`：走“用户拖框”那条路
+（`detect_light_in_box` → `reconstruct_light`），框取真值外接框外廓 24px 来
+模拟手拖整条斜带。框只定位置、不参与处理，所以这行的 `left15` / `damage`
+和“一键抠整页”那行是同一把尺子，用来盯“整条色带整片剖解”这条线有没有
+退化（它此前只活在一次探针里，基准里看不到）。
+
 ## 用法
 
 ```bash

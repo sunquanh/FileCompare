@@ -17,7 +17,13 @@
     <case>/input.png    带水印的输入
     <case>/mask.png     水印真值掩膜（255 = 水印像素）
     <case>/clean.png    干净参考（可选；没有就只算 hit/damage/fp）
-    <case>/meta.json    {"kind": "doc|photo|screen", "tiled": false}
+    <case>/meta.json    {"kind": "doc|photo|screen", "tiled": false,
+                         "box": [x0, y0, x1, y1]}   # box 可选，0~1 比例框
+
+带 `box` 的用例会多跑一行 `<case>:box`：走用户拖框那条路（detect_light_in_box
+→ reconstruct_light → 整片剖解），指标口径与一键抠完全一致，所以同一条真值上
+能直接比“一键抠整页”和“框选整条色带”两条线的 left15 / damage。box 是“用户
+拖的那一下”，真实用例里由真值外接框外扩容若干像素模拟，只定框位、不参与处理。
 
 用法：
 
@@ -329,8 +335,8 @@ def _residual_stats(rgb, out, mask):
     }
 
 
-def evaluate(case_dir, sens=0.0):
-    case_dir = Path(case_dir)
+def _load_case(case_dir):
+    """读一个用例：图、真值、干净参考（可选）、meta。"""
     meta = {}
     if (case_dir / "meta.json").is_file():
         meta = json.loads((case_dir / "meta.json").read_text(encoding="utf-8"))
@@ -341,16 +347,28 @@ def evaluate(case_dir, sens=0.0):
     clean = None
     if (case_dir / "clean.png").is_file():
         clean = _load(case_dir / "clean.png")
+    return rgb, mask, clean, meta
 
-    before_mb = _peak_mb()
-    started = time.perf_counter()
-    try:
-        out, status = wm.clean_light_watermark(rgb, sens=sens)
-    except TypeError:      # 旧版本还没有灵敏度旋钮，用默认行为量
-        out, status = wm.clean_light_watermark(rgb)
-    seconds = time.perf_counter() - started
-    after_mb = _peak_mb()
 
+def _box_from_meta(meta, width, height):
+    """meta 里的框 → box_pixels 吃的 0~1 比例框；没声明就返回 None。
+
+    框代表“用户拖的那一下”，不是检测器输出：真实用例里由真值外接框外扩容
+    若干像素模拟，只用来定框位，处理时不能读真值。
+    """
+    box = meta.get("box")
+    if not box or len(box) != 4:
+        return None
+    vals = [float(v) for v in box]
+    if meta.get("box_unit", "frac") == "px":
+        x0, y0, x1, y1 = vals
+        return (x0 / width, y0 / height, x1 / width, y1 / height)
+    return tuple(vals)
+
+
+def _measure(case_dir, meta, rgb, mask, clean, out, status, detail,
+             seconds, before_mb):
+    """统一下指标：一键抠与框选两条线共用，口径必须一样才能互比。"""
     delta = np.abs(out.astype(np.int16) - rgb.astype(np.int16)).max(axis=2)
     changed = delta > 2
     grew = wm._grow_mask(mask, 8) if mask.any() else mask
@@ -374,15 +392,16 @@ def evaluate(case_dir, sens=0.0):
                              - clean[mask].astype(np.int16)).mean())
         err_ratio = after / before if before > 1e-6 else None
     honest = True
-    if status.status == "unchanged":
+    if status in ("unchanged", "none", "rejected"):
         honest = bool(np.array_equal(out, rgb))
     vis = _residual_stats(rgb, out, mask)
+    after_mb = _peak_mb()
     return {
         "case": case_dir.name,
         "kind": meta.get("kind", "?"),
         "tiled": bool(meta.get("tiled", False)),
-        "status": status.status,
-        "detail": status.detail,
+        "status": status,
+        "detail": detail,
         "err_ratio": None if err_ratio is None else round(err_ratio, 4),
         "hit": round(inside, 4),
         "damage": round(outside, 6),
@@ -392,6 +411,46 @@ def evaluate(case_dir, sens=0.0):
         "sec": round(seconds, 2),
         "mb": None if after_mb is None else round(after_mb - (before_mb or 0), 1),
     }
+
+
+def evaluate(case_dir, sens=0.0):
+    """一键抠：clean_light_watermark 整条流水线。"""
+    case_dir = Path(case_dir)
+    rgb, mask, clean, meta = _load_case(case_dir)
+    before_mb = _peak_mb()
+    started = time.perf_counter()
+    try:
+        out, status = wm.clean_light_watermark(rgb, sens=sens)
+    except TypeError:      # 旧版本还没有灵敏度旋钮，用默认行为量
+        out, status = wm.clean_light_watermark(rgb)
+    seconds = time.perf_counter() - started
+    return _measure(case_dir, meta, rgb, mask, clean, out, status.status,
+                    status.detail, seconds, before_mb)
+
+
+def evaluate_box(case_dir, sens=0.0):
+    """框选路线：meta 声明了 box 才跑，量同一条真值上的 left15 / damage。
+
+    这条线只活在探针里过一次：框选整条色带（detect_light_in_box → 整片剖解）
+    的 left15 比一键抠低一个量级，但没有基准盯着，改动退化了也看不出来。
+    走的调用与 GUI 手拖框完全一致（reconstruct_light），只是框来自 meta。
+    """
+    case_dir = Path(case_dir)
+    rgb, mask, clean, meta = _load_case(case_dir)
+    box = _box_from_meta(meta, rgb.shape[1], rgb.shape[0])
+    if box is None:
+        return None
+    before_mb = _peak_mb()
+    started = time.perf_counter()
+    det = wm.detect_light_in_box(rgb, box, source="box", sens=sens)
+    out, action, detail = wm.reconstruct_light(
+        np.array(rgb, copy=True), box, det=det,
+        allow_inpaint=bool(meta.get("box_inpaint", False)), sens=sens)
+    seconds = time.perf_counter() - started
+    row = _measure(case_dir, meta, rgb, mask, clean, out, f"box:{action}",
+                   detail, seconds, before_mb)
+    row["case"] = f"{case_dir.name}:box"
+    return row
 
 
 def warn_truth_drift(cases_dir):
@@ -416,6 +475,9 @@ def run(cases_dir, sens=0.0):
         if not (case / "input.png").is_file():
             continue
         rows.append(evaluate(case, sens=sens))
+        box_row = evaluate_box(case, sens=sens)
+        if box_row is not None:
+            rows.append(box_row)
     return rows
 
 
@@ -454,7 +516,7 @@ def summarize(rows):
 
 
 def print_table(rows, summary):
-    print(f"{'用例':<18}{'类':<8}{'状态':<10}{'err':>7}{'hit':>7}"
+    print(f"{'用例':<20}{'类':<8}{'状态':<13}{'err':>7}{'hit':>7}"
           f"{'damage':>9}{'fp':>9}{'残留块':>7}{'残留面':>8}{'黄>15':>7}"
           f"{'解冷':>7}{'芯/边':>11}{'秒':>6}  detail")
     for r in rows:
@@ -468,7 +530,7 @@ def print_table(rows, summary):
                  f"{r['edge15'] if r['edge15'] is not None else '-'}"
             vis = (f"{r['vis_n']:>7}{r['vis_area']:>8.2f}{r['left15']:>7.2f}"
                    f"{r['cold']:>7.2f}{ce:>11}")
-        print(f"{r['case']:<18}{r['kind']:<8}{r['status']:<10}{err:>7}"
+        print(f"{r['case']:<20}{r['kind']:<8}{r['status']:<13}{err:>7}"
               f"{r['hit']:>7.2f}{r['damage']:>9.4f}{fp:>9}{vis}{r['sec']:>6.1f}"
               f"  {r['detail'][:34]}{flag}")
     print(f"\n合计 {summary['n']} 例：err 均值 {summary['err_mean']}"
