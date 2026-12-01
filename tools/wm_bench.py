@@ -126,6 +126,32 @@ def _stamp(img_arr, text, alpha, color, positions, size=64):
     return np.asarray(out.convert("RGB")), mask > 0
 
 
+def _stamp_band(img_arr, center, length, thick, angle_deg, color, alpha):
+    """在图上叠一整条实心斜带（不是笔画），返回 (带水印图, 带掩膜)。
+
+    拍屏页那条淡黄水印是实心带，合成样本也得是带才走得到“整片剖解”那条
+    分支；`photo_blue_band` 用同一个生成器造一条蓝色带，专门盯“换了颜色
+    还揭不揭得掉、反解里的黄度护栏会不会把它挡住”。
+    """
+    height, width = img_arr.shape[:2]
+    layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    th = math.radians(angle_deg)
+    ux, uy = math.cos(th), math.sin(th)
+    nx, ny = -uy, ux
+    cx, cy = center
+    pts = []
+    for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+        pts.append((cx + sx * length / 2.0 * ux + sy * thick / 2.0 * nx,
+                    cy + sx * length / 2.0 * uy + sy * thick / 2.0 * ny))
+    d.polygon(pts, fill=(color[0], color[1], color[2],
+                         int(round(alpha * 255))))
+    base = Image.fromarray(img_arr).convert("RGBA")
+    out = Image.alpha_composite(base, layer)
+    mask = np.asarray(layer)[..., 3] > 0
+    return np.asarray(out.convert("RGB")), mask
+
+
 def _as_jpeg(arr, quality=55):
     """存一次 JPEG 再读回来：模拟“转发过一次”的图（8×8 块噪声 + 色度下采样）。"""
     buf = io.BytesIO()
@@ -162,16 +188,19 @@ def make_fixtures(out_dir):
     out_dir = Path(out_dir)
     cases = []
 
-    def save(name, arr, mask, clean, kind, tiled=False, note=""):
+    def save(name, arr, mask, clean, kind, tiled=False, note="", box=None):
         d = out_dir / name
         d.mkdir(parents=True, exist_ok=True)
         Image.fromarray(arr).save(d / "input.png")
         Image.fromarray((mask.astype(np.uint8)) * 255).save(d / "mask.png")
         if clean is not None:
             Image.fromarray(clean).save(d / "clean.png")
+        meta = {"kind": kind, "tiled": tiled, "note": note}
+        if box is not None:
+            meta["box"] = [round(float(v), 6) for v in box]
+            meta["box_unit"] = "frac"
         (d / "meta.json").write_text(
-            json.dumps({"kind": kind, "tiled": tiled, "note": note},
-                       ensure_ascii=False), encoding="utf-8")
+            json.dumps(meta, ensure_ascii=False), encoding="utf-8")
         cases.append(name)
 
     # 1. 文档 + 淡黄水印
@@ -225,7 +254,28 @@ def make_fixtures(out_dir):
     save("doc_jpeg", _as_jpeg(arr), mask, _as_jpeg(clean), "doc",
          note="JPEG q=55 二次压缩")
 
-    # 8~10. 干净样本（假阳性探测：改动必须是 0）
+    # 8. 照片 + 蓝色实心带（框选整条色带的非黄用例）：现在这条“整片剖解”
+    #    只验过淡黄带，换了颜色会不会被反解里那条“黄度不得低于背景色”的
+    #    护栏挡住，从来没量过。`<case>:box` 那行就是盯这个：揭完之后带内
+    #    颜色要回到照片本身，不能留蓝、也不能被抬成另一边。
+    #    底图必须是照片（草地）而不是白纸：细尺度去趋势半径 = 框短边/8，
+    #    纸面上一整条均匀淡蓝带是被当成低频背景减掉的，只剩两条边，种子
+    #    掩膜不到带的一成，整条带根本揭不动（实测白纸上 64px 带只检出 11%、
+    #    带内误差 0.97）；照片的草纹理把带抬成真信号，检出覆盖 99%。
+    #    框取真值外接框外扩 24px，与真实用例同一口径。
+    clean = _photo(width=900, height=1200, seed=5, palette="grass")
+    arr, mask = _stamp_band(clean, (450, 600), 780, 64, 18.0,
+                            (196, 236, 252), 0.55)
+    rows = np.flatnonzero(mask.any(axis=1))
+    cols = np.flatnonzero(mask.any(axis=0))
+    band_box = (max(0, int(cols[0]) - 24) / 900.0,
+                max(0, int(rows[0]) - 24) / 1200.0,
+                min(900, int(cols[-1]) + 25) / 900.0,
+                min(1200, int(rows[-1]) + 25) / 1200.0)
+    save("photo_blue_band", arr, mask, clean, "photo", box=band_box,
+         note="蓝色实心带 α=0.55，框=真值外接框外扩 24px")
+
+    # 9~11. 干净样本（假阳性探测：改动必须是 0）
     clean = _doc(seed=17)
     save("clean_doc", clean, np.zeros(clean.shape[:2], bool), clean, "doc")
     clean = _photo(seed=8, palette="wall")
