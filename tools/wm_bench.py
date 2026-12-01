@@ -152,6 +152,17 @@ def _stamp_band(img_arr, center, length, thick, angle_deg, color, alpha):
     return np.asarray(out.convert("RGB")), mask
 
 
+def _warm_page(width=900, height=1200, seed=3):
+    """暖色纸面（无字）：只压 G、B，留纸面渐变与噪点。
+
+    非黄带要走进 `_unblend_band`，得让实测带方向与胜出色系的先验拧着：
+    暖纸上的白/灰蓝带，偏离以 −R 为主，而“蓝”先验以 +B 为主。
+    """
+    arr = _paper(width, height, seed).astype(np.float32)
+    arr *= np.array([1.0, 0.95, 0.80], np.float32)
+    return np.clip(arr, 0, 255).astype(np.uint8)
+
+
 def _as_jpeg(arr, quality=55):
     """存一次 JPEG 再读回来：模拟“转发过一次”的图（8×8 块噪声 + 色度下采样）。"""
     buf = io.BytesIO()
@@ -275,7 +286,29 @@ def make_fixtures(out_dir):
     save("photo_blue_band", arr, mask, clean, "photo", box=band_box,
          note="蓝色实心带 α=0.55，框=真值外接框外扩 24px")
 
-    # 9~11. 干净样本（假阳性探测：改动必须是 0）
+    # 9. 暖纸 + 灰蓝实心斜带：非黄带、真的走进“黄度不得低于背景色”那条
+    #    护栏的用例。护栏只在 _unblend_band 里，而它只在“量出来的带方向与
+    #    胜出色系的先验拧着”（夹角 > 23°）时才接手：暖纸上的灰蓝带正好满
+    #    足（带的偏离以 −R 为主，“蓝”先验以 +B 为主）。实测带下背景揭回
+    #    (248,236,198)，干净参考 (248,235,198)，带内误差剩 3%；护栏确实跑
+    #    了，但没把该揭的颜色钳住。
+    #    注意：这条带压在空白纸面上。同一几何下把带压到文字上，投影法会
+    #    把墨迹沿 −d 抬成黄色（实测字从 (52,49,44) 变成 (243,208,121)），
+    #    那是“墨迹被当成水印”的老问题、与护栏无关，所以真值先取空面带，
+    #    把这条分支本身钉住。
+    clean = _warm_page(900, 1200, seed=41)
+    arr, mask = _stamp_band(clean, (450, 600), 780, 64, 18.0,
+                            (200, 205, 212), 0.60)
+    rows = np.flatnonzero(mask.any(axis=1))
+    cols = np.flatnonzero(mask.any(axis=0))
+    band_box = (max(0, int(cols[0]) - 24) / 900.0,
+                max(0, int(rows[0]) - 24) / 1200.0,
+                min(900, int(cols[-1]) + 25) / 900.0,
+                min(1200, int(rows[-1]) + 25) / 1200.0)
+    save("doc_slate_band", arr, mask, clean, "doc", box=band_box,
+         note="暖纸上灰蓝实心带 α=0.60，框=真值外接框外扩 24px")
+
+    # 10~12. 干净样本（假阳性探测：改动必须是 0）
     clean = _doc(seed=17)
     save("clean_doc", clean, np.zeros(clean.shape[:2], bool), clean, "doc")
     clean = _photo(seed=8, palette="wall")

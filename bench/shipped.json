@@ -1,16 +1,16 @@
 {
  "summary": {
-  "n": 12,
+  "n": 14,
   "fp_total": 0.0,
   "damage_max": 0.035744,
-  "hit_mean": 0.6309,
-  "err_mean": 0.4096,
-  "err_n": 9,
+  "hit_mean": 0.6831,
+  "err_mean": 0.3443,
+  "err_n": 11,
   "dishonest": 0,
-  "sec_sum": 55.1,
-  "left15_n": 9,
-  "left15_mean": 0.1087,
-  "cold_mean": 0.193
+  "sec_sum": 72.1,
+  "left15_n": 11,
+  "left15_mean": 0.0892,
+  "cold_mean": 0.1641
  },
  "sens": 0.0,
  "cases": [
@@ -25,8 +25,8 @@
    "damage": 0.0,
    "fp": 0.0,
    "honest": true,
-   "sec": 0.83,
-   "mb": 15.4
+   "sec": 0.82,
+   "mb": 15.3
   },
   {
    "case": "clean_photo",
@@ -39,8 +39,8 @@
    "damage": 0.0,
    "fp": 0.0,
    "honest": true,
-   "sec": 2.67,
-   "mb": 5.6
+   "sec": 2.63,
+   "mb": 5.7
   },
   {
    "case": "clean_screen",
@@ -53,8 +53,8 @@
    "damage": 0.0,
    "fp": 0.0,
    "honest": true,
-   "sec": 1.59,
-   "mb": 12.2
+   "sec": 1.5,
+   "mb": 12.3
   },
   {
    "case": "doc_gray",
@@ -76,8 +76,8 @@
    "edge15": 0.0,
    "core_n": 10942,
    "edge_n": 5900,
-   "sec": 0.81,
-   "mb": 14.1
+   "sec": 0.78,
+   "mb": 12.5
   },
   {
    "case": "doc_jpeg",
@@ -99,8 +99,54 @@
    "edge15": 0.0036,
    "core_n": 4716,
    "edge_n": 3938,
-   "sec": 3.23,
-   "mb": 13.8
+   "sec": 3.26,
+   "mb": 13.9
+  },
+  {
+   "case": "doc_slate_band",
+   "kind": "doc",
+   "tiled": false,
+   "status": "clean",
+   "detail": "5 个水印区已反解",
+   "err_ratio": 0.0688,
+   "hit": 0.9924,
+   "damage": 0.0,
+   "fp": null,
+   "honest": true,
+   "vis_n": 0,
+   "vis_max": 0,
+   "vis_area": 0.0,
+   "left15": 0.0025,
+   "cold": 0.0674,
+   "core15": 0.0025,
+   "edge15": 0.0009,
+   "core_n": 47278,
+   "edge_n": 2122,
+   "sec": 11.42,
+   "mb": 12.4
+  },
+  {
+   "case": "doc_slate_band:box",
+   "kind": "doc",
+   "tiled": false,
+   "status": "box:unblend",
+   "detail": "反解干净",
+   "err_ratio": 0.0321,
+   "hit": 1.0,
+   "damage": 0.0,
+   "fp": null,
+   "honest": true,
+   "vis_n": 0,
+   "vis_max": 0,
+   "vis_area": 0.0,
+   "left15": 0.0,
+   "cold": 0.0,
+   "core15": 0.0,
+   "edge15": 0.0,
+   "core_n": 47278,
+   "edge_n": 2122,
+   "sec": 2.59,
+   "mb": 16.3
   },
   {
    "case": "doc_tiled",
@@ -122,8 +168,8 @@
    "edge15": 0.0001,
    "core_n": 21720,
    "edge_n": 18510,
-   "sec": 3.2,
-   "mb": 13.1
+   "sec": 3.3,
+   "mb": 15.4
   },
   {
    "case": "doc_yellow",
@@ -145,8 +191,8 @@
    "edge15": 0.0059,
    "core_n": 7074,
    "edge_n": 5907,
-   "sec": 3.2,
-   "mb": 12.6
+   "sec": 3.75,
+   "mb": 13.8
   },
   {
    "case": "photo_blue_band",
@@ -168,8 +214,8 @@
    "edge15": 0.0966,
    "core_n": 47278,
    "edge_n": 2122,
-   "sec": 18.27,
-   "mb": 13.2
+   "sec": 19.29,
+   "mb": 11.5
   },
   {
    "case": "photo_blue_band:box",
@@ -191,8 +237,8 @@
    "edge15": 0.2064,
    "core_n": 47278,
    "edge_n": 2122,
-   "sec": 2.71,
-   "mb": 12.1
+   "sec": 2.9,
+   "mb": 13.3
   },
   {
    "case": "photo_blue_sky",
@@ -214,8 +260,8 @@
    "edge15": 0.4846,
    "core_n": 5284,
    "edge_n": 3178,
-   "sec": 5.95,
-   "mb": 5.1
+   "sec": 6.75,
+   "mb": 4.2
   },
   {
    "case": "photo_yellow",
@@ -237,8 +283,8 @@
    "edge15": 0.1444,
    "core_n": 7272,
    "edge_n": 4148,
-   "sec": 9.23,
-   "mb": 2.0
+   "sec": 8.92,
+   "mb": 4.9
   },
   {
    "case": "screen_yellow",
@@ -260,8 +306,8 @@
    "edge15": 0.0099,
    "core_n": 4774,
    "edge_n": 2940,
-   "sec": 3.44,
-   "mb": 10.8
+   "sec": 4.16,
+   "mb": 17.4
   }
  ]
 }
