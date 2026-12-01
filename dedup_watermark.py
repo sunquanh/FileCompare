@@ -2227,8 +2227,6 @@ def _unblend_band(rgb, det, box, sens=0.0):
     fix_luma = np.tensordot(out, _LUMA_WEIGHTS, axes=([2], [0]))
     bad = (p > 0) & (fix_luma < src_luma - 40.0)
     out[bad] = sub[bad]
-    fixed = np.array(rgb, dtype=np.uint8, copy=True)
-    fixed[my0:my1, mx0:mx1] = np.rint(np.clip(out, 0, 255)).astype(np.uint8)
     # 残留用同一把尺子量：沿同一条方向扣完还剩多少投影。在 fixed 上重跑
     # detect_light_in_box 会把页面底色噪声当成残留（实测报 70~384%），
     # 触发整框补图，left15 从 0.023 反弹到 0.31。
@@ -2242,6 +2240,23 @@ def _unblend_band(rgb, det, box, sens=0.0):
     full[my0:my1, mx0:mx1] = mask
     residual = np.zeros((height, width), dtype=bool)
     residual[my0:my1, mx0:mx1] = residual_crop
+    # 护栏二：黄度不得低于纸面。黄水印是半透明覆盖，揭掉之后任何像素的黄
+    # 度只会向纸面靠、不该比纸面更冷；投影法在带内的深色文字上会把墨迹自
+    # 身的深度当成“黄”整段扣掉（拍屏页实测真值里 17.6% 的像素比纸面冷 12
+    # 以上、p1 到 -346，看上去就是一行行发蓝的字）。抬黄度只需压低 B，且
+    # 只钳这一步真正改过的像素：没水印的正文本来就比纸面黄度低，全图钳会
+    # 把它们一起改掉（实测 damage 0.0033 -> 0.0421）。放在残留复检之后，
+    # 是因为钳制会把部分像素推回黄色，先钳会让残留复检误判成没解完。
+    # 目标用框内实测背景色 bg（从带外量的单一色）而不是逐块纸色：带内的
+    # 块纸色本身偏黄，拿它当基准线会把钳完的像素留在“还黄 >15”里
+    # （实测 left15 0.045 -> 0.079）。
+    bg_y = float(bg[0] + bg[1] - 2.0 * bg[2])
+    out_y = out[..., 0] + out[..., 1] - 2.0 * out[..., 2]
+    cold = (p > 0.0) & (out_y < bg_y)
+    bmax = (out[..., 0] + out[..., 1] - bg_y) * 0.5
+    out[..., 2] = np.where(cold, np.minimum(out[..., 2], bmax), out[..., 2])
+    fixed = np.array(rgb, dtype=np.uint8, copy=True)
+    fixed[my0:my1, mx0:mx1] = np.rint(np.clip(out, 0, 255)).astype(np.uint8)
     return fixed, full, residual
 
 
