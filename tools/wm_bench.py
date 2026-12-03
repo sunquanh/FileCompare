@@ -386,6 +386,12 @@ def _residual_stats(rgb, out, mask):
     淡粉）的像素又会和残留的正黄抵消。用户的判据是“一眼还看得见几处黄”，
     所以按连通块报，并把“满覆盖芯 / 半覆盖边”分开（同一份掩膜几何上拆开，
     不新增真值文件）：芯 = 4 邻域全在掩膜里，边 = 掩膜减芯。
+
+    分母剔掉带内的墨迹：真值里的字本来就不黄（拍屏页字芯 B−R 4），反解把字
+    当“黄”一起扣蓝之后，left15 反而因为“不黄了”而变好看——分母留着字，
+    指标就在奖励把字扣蓝。字只按输入图判（比紧邻纸面暗 40 以上），看输出会
+    让“改成什么样”决定自己算不算字；字被扣成什么样另外报 ink_bmr（输出 −
+    输入的平均 B−R）。
     """
     if not mask.any():
         return {}
@@ -396,12 +402,19 @@ def _residual_stats(rgb, out, mask):
     ring = wm._grow_mask(mask, 12) & ~wm._grow_mask(mask, 8)
     ybg = float(np.median(y(a)[ring])) if ring.any() else float(np.median(y(a)))
     resid = y(b) - ybg
+    lum = (0.299 * a[..., 0] + 0.587 * a[..., 1] + 0.114 * a[..., 2])
+    lum_bg = float(np.median(lum[ring])) if ring.any() else float(np.median(lum))
+    ink = mask & (lum < lum_bg - 40.0)
+    body = mask & ~ink
+    bmr = b[..., 2].astype(np.float32) - b[..., 0].astype(np.float32)
+    bmr0 = a[..., 2].astype(np.float32) - a[..., 0].astype(np.float32)
     core = mask & ~wm._grow_mask(~mask, 1)
     edge = mask & ~core
     strong = mask & (resid > 10.0)
     n, big, total = _blob_areas(strong)
     share = total / max(int(mask.sum()), 1)
     def part(sel):
+        sel = sel & body
         if not sel.any():
             return None
         return round(float((resid[sel] > 15.0).mean()), 4)
@@ -409,8 +422,12 @@ def _residual_stats(rgb, out, mask):
         "vis_n": n,
         "vis_max": big,
         "vis_area": round(share, 4),
-        "left15": round(float((resid[mask] > 15.0).mean()), 4),
+        "left15": (round(float((resid[body] > 15.0).mean()), 4)
+                   if body.any() else 0.0),
         "cold": round(float((resid[mask] < -6.0).mean()), 4),
+        "ink_n": int(ink.sum()),
+        "ink_bmr0": round(float(bmr0[ink].mean()), 1) if ink.any() else None,
+        "ink_bmr": round(float(bmr[ink].mean()), 1) if ink.any() else None,
         "core15": part(core),
         "edge15": part(edge),
         "core_n": int(core.sum()),
@@ -601,18 +618,20 @@ def summarize(rows):
 def print_table(rows, summary):
     print(f"{'用例':<20}{'类':<8}{'状态':<13}{'err':>7}{'hit':>7}"
           f"{'damage':>9}{'fp':>9}{'残留块':>7}{'残留面':>8}{'黄>15':>7}"
-          f"{'解冷':>7}{'芯/边':>11}{'秒':>6}  detail")
+          f"{'解冷':>7}{'字B-R':>9}{'芯/边':>11}{'秒':>6}  detail")
     for r in rows:
         err = "-" if r["err_ratio"] is None else f"{r['err_ratio']:.2f}"
         fp = "-" if r["fp"] is None else f"{r['fp']:.4f}"
         flag = "" if r["honest"] else "  <-- 状态与像素不符"
         if r.get("left15") is None:
-            vis = f"{'-':>7}{'-':>8}{'-':>7}{'-':>7}{'-':>11}"
+            vis = f"{'-':>7}{'-':>8}{'-':>7}{'-':>7}{'-':>9}{'-':>11}"
         else:
             ce = f"{r['core15'] if r['core15'] is not None else '-'}/" \
                  f"{r['edge15'] if r['edge15'] is not None else '-'}"
+            cast = ("-" if r.get("ink_bmr") is None
+                    else f"{r['ink_bmr0']:.0f}->{r['ink_bmr']:.0f}")
             vis = (f"{r['vis_n']:>7}{r['vis_area']:>8.2f}{r['left15']:>7.2f}"
-                   f"{r['cold']:>7.2f}{ce:>11}")
+                   f"{r['cold']:>7.2f}{cast:>9}{ce:>11}")
         print(f"{r['case']:<20}{r['kind']:<8}{r['status']:<13}{err:>7}"
               f"{r['hit']:>7.2f}{r['damage']:>9.4f}{fp:>9}{vis}{r['sec']:>6.1f}"
               f"  {r['detail'][:34]}{flag}")

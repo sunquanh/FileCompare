@@ -2121,6 +2121,102 @@ def _estimate_box_ref(arr, det, fixed_ref):
     return tuple(float(v) for v in np.clip(est, 0, 255))
 
 
+def _band_amplitudes(proj, paper, arr, d, mask, unknown, bg_y, bins=8):
+    """沿带分箱重估幅值（局部纸色基线）并按箱封顶，返回 (幅值图, 纸色黄度图)。
+
+    全局一条 ray、一个 cap 时，剩下的黄斑全挤在带最强的那一端（拍屏页左下
+    四块占强黄残留的 69%）。问题不在 ray 的方向，在纸色基线：带内的块纸色
+    本身偏黄，估高几级就把这一段每个像素的投影一起吃掉几级，整段一起欠
+    着；按全局 p99 定的 cap 又是照最强端配的，弱端用不上，强端也补不回来。
+
+    这里只把纸色基线局部化，不碰 ray：把掩膜当成一条斜条，沿它的主轴切
+    bins 段，每段取带两侧紧邻的已知像素中位色，沿横向位置线性插值出段内
+    纸色 paper_hat，段内幅值改用 (I − paper_hat)·d（等价于在原投影上加一
+    个随横向位置变化的偏移），封顶也按段算。段与段之间的纸色估计做三点平
+    滑，免得相邻段的幅值在段缝上跳一级。
+
+    估不出来（掩膜太小、某段两侧没有足够已知像素）时返回 None，调用方退
+    回全局 cap，行为与改动前一致。
+    """
+    height, width = mask.shape
+    ys, xs = np.nonzero(mask)
+    if ys.size < 400:
+        return None
+    cy = ys.astype(np.float64) - ys.mean()
+    cx = xs.astype(np.float64) - xs.mean()
+    var_y = float(np.mean(cy * cy))
+    var_x = float(np.mean(cx * cx))
+    cov = float(np.mean(cy * cx))
+    if var_y + var_x < 1e-6:
+        return None
+    # 主轴 = 协方差矩阵最大特征向量的方向角；斜带按 x/y 切段会切出斜边
+    ang = 0.5 * np.arctan2(2.0 * cov, var_y - var_x)
+    uy, ux = float(np.cos(ang)), float(np.sin(ang))
+    gy = np.arange(height, dtype=np.float32)[:, None]
+    gx = np.arange(width, dtype=np.float32)[None, :]
+    su = gy * uy + gx * ux          # 沿带
+    sv = -gy * ux + gx * uy         # 跨带
+    su_m = ys * uy + xs * ux
+    edges = np.unique(np.percentile(su_m, np.linspace(0.0, 100.0, bins + 1)))
+    if edges.size < 3:
+        return None
+    known = ~np.asarray(unknown, dtype=bool)
+
+    def slab_of(i):
+        e0, e1 = float(edges[i]), float(edges[i + 1])
+        if i == edges.size - 2:
+            return (su >= e0) & (su <= e1)      # 末段含右边界
+        return (su >= e0) & (su < e1)
+
+    # 先量每段两侧的纸色，再统一平滑：段边是斜的，逐段当场算会在段缝
+    # 上留一条幅值台阶。
+    parts = []
+    for i in range(edges.size - 1):
+        slab = slab_of(i)
+        in_slab = slab & mask
+        if int(in_slab.sum()) < 200:
+            continue
+        v0, v1 = (float(v) for v in np.percentile(sv[in_slab], (5.0, 95.0)))
+        if v1 - v0 < 6.0:
+            continue
+        half = max(4.0, 0.35 * (v1 - v0))
+        lo = slab & known & (sv >= v0 - half) & (sv < v0)
+        hi = slab & known & (sv > v1) & (sv <= v1 + half)
+        if int(lo.sum()) < 60 or int(hi.sum()) < 60:
+            continue
+        parts.append((i, v0, v1,
+                      np.median(arr[lo], axis=0).astype(np.float32),
+                      np.median(arr[hi], axis=0).astype(np.float32)))
+    if not parts:
+        return None
+    lo_ref = np.stack([one[3] for one in parts])
+    hi_ref = np.stack([one[4] for one in parts])
+    if lo_ref.shape[0] >= 3:
+        lo_ref[1:-1] = (lo_ref[:-2] + 2.0 * lo_ref[1:-1] + lo_ref[2:]) * 0.25
+        hi_ref[1:-1] = (hi_ref[:-2] + 2.0 * hi_ref[1:-1] + hi_ref[2:]) * 0.25
+    cap_all = max(24.0, 1.6 * float(np.percentile(proj[mask], 99.0)))
+    p = np.clip(proj, 0.0, cap_all)
+    ty = np.full(mask.shape, float(bg_y), dtype=np.float32)
+    for k, (i, v0, v1, _lo, _hi) in enumerate(parts):
+        slab = slab_of(i)
+        # 横向位置 → 段内纸色。带宽几十像素，纸色在这么短的距离上基本
+        # 是直线变化，线性插值够用，也不需要知道逐个像素的 α。
+        t = np.clip((sv[slab] - v0) / (v1 - v0), 0.0, 1.0)[:, None]
+        ph = lo_ref[k] * (1.0 - t) + hi_ref[k] * t
+        # 纸色偏移换算成投影偏移。只补不欠：插值纸色比块纸色更暖（δ<0）时
+        # 一律不动——那说明这一段的块纸色本来就没估高，减幅值只会把黄留在
+        # 原地（实测带最强端的十分位 frac>15 从 0.25 反弹到 0.34、left15
+        # 0.0472→0.0600），夹到 >=0 后两端都不欠、也没多出新黄。
+        delta = np.clip(np.einsum("nk,k->n", ph - paper[slab], d), 0.0, 32.0)
+        pj = proj[slab] + delta
+        inner = mask[slab]
+        cap = (max(24.0, 1.6 * float(np.percentile(pj[inner], 99.0)))
+               if inner.any() else cap_all)
+        p[slab] = np.clip(pj, 0.0, cap)
+        ty[slab] = ph @ np.array([1.0, 1.0, -2.0], dtype=np.float32)
+    return p, ty
+
+
 def _unblend_band(rgb, det, box, sens=0.0):
     """框内“整片实心色带”水印的逐像素投影反解，返回 (fixed, mask) 或 None。
 
@@ -2130,7 +2226,8 @@ def _unblend_band(rgb, det, box, sens=0.0):
     （实测 left15 0.692→0.680，用户看到的就是“还是黄的”）。方向本身在框
     里量得出来：拿首轮掩膜芯部估方向、分块中位估纸色，再沿方向把掩膜扩成
     整片带，最后按投影整段扣掉——口径与 _project_light_watermark 一致，只
-    是纸色和方向都在框内估，不靠全图。
+    是纸色和方向都在框内估，不靠全图。幅值与封顶再沿带分箱重估一次
+    （_band_amplitudes）：全局一个 cap 时厚的那一端会整段欠着。
 
     扩掩膜的门限取“掩膜外稳健噪声”与“芯部中位投影的 45%”里较小的那个：
     只看噪声门会把框内代码文字的边缘也吞进来（实测掩膜从 6.6 万涨到 15
@@ -2189,6 +2286,7 @@ def _unblend_band(rgb, det, box, sens=0.0):
     norm = float(np.linalg.norm(ray))
     bg = (np.asarray(src.bg, dtype=np.float32) if src.bg is not None
           else np.median(paper[seed], axis=0).astype(np.float32))
+    bg_y = float(bg[0] + bg[1] - 2.0 * bg[2])
     prior = (np.asarray(BOX_TINT_REFS.get(det.tint, LIGHT_REF), dtype=np.float32)
              - bg)
     pn = float(np.linalg.norm(prior))
@@ -2218,9 +2316,15 @@ def _unblend_band(rgb, det, box, sens=0.0):
         if paper is None:
             return None
     proj = np.einsum("ijk,k->ij", sub - paper, d)
-    cap = max(24.0, 1.6 * float(np.percentile(proj[mask], 99.0)))
-    p = np.clip(proj, 0.0, cap)
-    p[~_grow_mask(mask, 2)] = 0.0
+    unknown = _grow_mask(mask, 2)
+    got = _band_amplitudes(proj, paper, sub, d, mask, unknown, bg_y)
+    if got is None:
+        cap = max(24.0, 1.6 * float(np.percentile(proj[mask], 99.0)))
+        p = np.clip(proj, 0.0, cap)
+        target_y = np.full(mask.shape, bg_y, dtype=np.float32)
+    else:
+        p, target_y = got
+    p[~unknown] = 0.0
     out = sub - p[..., None] * d
     # 护栏：扣得比原图暗太多说明纸色/方向估偏了，保留原值
     src_luma = np.tensordot(sub, _LUMA_WEIGHTS, axes=([2], [0]))
@@ -2247,13 +2351,17 @@ def _unblend_band(rgb, det, box, sens=0.0):
     # 只钳这一步真正改过的像素：没水印的正文本来就比纸面黄度低，全图钳会
     # 把它们一起改掉（实测 damage 0.0033 -> 0.0421）。放在残留复检之后，
     # 是因为钳制会把部分像素推回黄色，先钳会让残留复检误判成没解完。
-    # 目标用框内实测背景色 bg（从带外量的单一色）而不是逐块纸色：带内的
-    # 块纸色本身偏黄，拿它当基准线会把钳完的像素留在“还黄 >15”里
-    # （实测 left15 0.045 -> 0.079）。
-    bg_y = float(bg[0] + bg[1] - 2.0 * bg[2])
+    # 目标曾一律用框内实测背景色 bg（从带外量的单一色）：带内的块纸色本身
+    # 偏黄，拿它当基准线会把钳完的像素留在“还黄 >15”里（实测 left15 0.045
+    # -> 0.079）。现在只在“纸色比环背景更蓝”的那一段把纸色当更松的下限，
+    # 黄的那一端仍以 bg 为准，不把已经解对的像素按回去。
     out_y = out[..., 0] + out[..., 1] - 2.0 * out[..., 2]
-    cold = (p > 0.0) & (out_y < bg_y)
-    bmax = (out[..., 0] + out[..., 1] - bg_y) * 0.5
+    # 基准改成“不比当地纸面更冷”：分段估出的纸色有时比框外环背景更蓝
+    # （纸面沿带有渐变），仍拿 bg_y 当线会把刚解对的那一段又按回黄；纸色
+    # 比环背景暖时仍用环背景，保守不变。
+    goal_y = np.minimum(bg_y, target_y)
+    cold = (p > 0.0) & (out_y < goal_y)
+    bmax = (out[..., 0] + out[..., 1] - goal_y) * 0.5
     out[..., 2] = np.where(cold, np.minimum(out[..., 2], bmax), out[..., 2])
     fixed = np.array(rgb, dtype=np.uint8, copy=True)
     fixed[my0:my1, mx0:mx1] = np.rint(np.clip(out, 0, 255)).astype(np.uint8)
