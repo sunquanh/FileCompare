@@ -5488,7 +5488,8 @@ class WatermarkPage(ToolPage):
                  justify="left", wraplength=s(300),
                  text="1. 选照片，点右上「一键去水印」\n"
                       "2. 解不净会自动把残留框好，再点一次\n"
-                      "3. 只想处理某一块，就在右边预览上拖个框").pack(
+                      "3. 只想处理某一块就拖个框：有框只动框里，\n"
+                      "   框里什么都没找到时自动退回整张找").pack(
             fill="x", pady=(s(10), 0))
         self.box_hint = tk.Label(d, text="", bg=t.CARD, fg=t.MUTED,
                                  font=t.font(8), anchor="w")
@@ -5662,7 +5663,7 @@ class WatermarkPage(ToolPage):
     def _update_box_hint(self):
         n = len(self.boxes)
         self.box_hint.configure(
-            text=(f"已框 {n} 处 · 再点「一键去水印」只处理这些框"
+            text=(f"已框 {n} 处 · 再点只处理这些框；框里没东西会自动改整张"
                   if n else "未框选 · 点「一键去水印」自动找整张"))
 
     def _add_from_fields(self):
@@ -5982,14 +5983,20 @@ class WatermarkPage(ToolPage):
             pass
 
     def start_once(self):
-        """一键去水印：没框就整张自动找；有框就只动框里。
+        """一键去水印：有框就只动框里；框里什么都没处理到就退回整张自动找。
 
-        分界就是 self.boxes：手拖过框（或上次自动把残留框好了）表示“只处理
-        这一块”。不是口味问题——拍屏带那例只动框内 left15 0.049 /
+        分界仍是 self.boxes：手拖过框（或上次自动把残留框好了）表示“只处理
+        这一块”。不是口味问题——拍屏带那例只动框内 left15 0.047 /
         damage 0.0030，先整页自动再框是 0.22 / 0.0093。
+
+        但框会从设置里恢复（wm_boxes），换成另一张水印图时那个旧框对不上，
+        只动框里就什么也不改——用户看到的是“一键去水印点了没反应”。所以框
+        选这一轮如果 clean/partial 都是 0（一个像素都没动），同一轮里再按
+        整张自动找一次；只退一次，不会来回套。
         """
         if self.busy:
             return
+        self._fallback_pending = bool(self.boxes)
         if self.boxes:
             self.start_light_boxes()
         else:
@@ -6034,12 +6041,12 @@ class WatermarkPage(ToolPage):
                         on_progress=prog, subdir=subdir,
                         strip_gps=bool(self.sw_gps.value))
                 else:
-                    # 记下的框（比如徽标位置）一并套用：白字不透明，反解救不
-                    # 回来，只能反解完再把它整块补掉
+                    # 这条只在没有框（或旧框没命中、已被清掉）时进来：整张自动
+                    # 找，不按框整块补。不透明水印走「整块补图」那个入口。
                     result = wmark.batch_remove_light(
                         photos, out_dir=out_dir, cancel=cancel,
                         on_progress=prog, subdir=subdir,
-                        boxes=list(self.boxes) or None, method=method,
+                        boxes=None, method=method,
                         strip_gps=bool(self.sw_gps.value), learn=learn,
                         # 单张连点两次就要重算：输出已存在就跳过的话，用户
                         # 看到的还是上一版（旧参数/旧代码）的结果
@@ -6064,10 +6071,11 @@ class WatermarkPage(ToolPage):
                          name="watermark-light").start()
 
     def start_light_boxes(self):
-        """有框时走这条：只动框里，不跑整页自动检测。
+        """有框时走这条：只动框里，不跑整页自动检测，也不整块补图。
 
-        框里是浅色水印就反解；框里只认出不透明的一小块（白字徽标）才整块
-        补——allow_inpaint 只放开这一支，别的一律不重画。
+        框里是浅色水印就反解；什么都认不出来就什么也不改（返回 unchanged），
+        由 start_once 决定要不要退回整张自动找。不透明 logo 不在这里补：
+        程序分不开“框里没东西”和“不透明徽标”，开了就会把旧框整块重画。
         """
         if self.busy:
             return
@@ -6101,7 +6109,7 @@ class WatermarkPage(ToolPage):
                     photos, boxes, out_dir=out_dir, cancel=cancel,
                     on_progress=prog, subdir=subdir,
                     strip_gps=bool(self.sw_gps.value),
-                    allow_inpaint=True, overwrite=len(photos) == 1)
+                    overwrite=len(photos) == 1)
             except Exception as exc:
                 result = {"done": 0, "skipped": 0, "total": total,
                           "failed": [(str(exc), str(exc))]}
@@ -6113,6 +6121,8 @@ class WatermarkPage(ToolPage):
     def start(self):
         if self.busy:
             return
+        # 整块补图不参与「框里没东西就退回整张找」那条链，清掉可能残留的标记
+        self._fallback_pending = False
         photos = self._photos_cache
         if photos is None:
             photos = self._photos()
@@ -6160,6 +6170,21 @@ class WatermarkPage(ToolPage):
         t = self.theme
         self._cancel = None
         self._lock(False)
+        if getattr(self, "_fallback_pending", False):
+            self._fallback_pending = False
+            if not (result.get("clean") or result.get("partial")):
+                # 框里一个像素都没改：这个框（很可能从设置里恢复的）对这张图
+                # 不成立。清掉它再按整张自动找一次，否则换一张图就“点了没
+                # 反应”。设置里记的 wm_boxes 不动，换回原图仍然能用。
+                self.boxes = []
+                self._auto_boxes = False
+                self._update_box_hint()
+                self._redraw()
+                self._paint_status("框里没找到水印，已改按整张自动找")
+                self.app.log("框里没找到可处理的水印，已改按整张自动找…",
+                             "info")
+                self.start_light()
+                return
         done = result.get("done", 0)
         skipped = result.get("skipped", 0)
         failed = result.get("failed") or []
