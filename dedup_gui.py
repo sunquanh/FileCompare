@@ -5422,7 +5422,11 @@ class LightPreviewDialog(tk.Toplevel):
 
 # ---------------------------------------------------------------- 去水印页
 class WatermarkPage(ToolPage):
-    """照片去水印：选一张照片，框出水印位置用四周内容补上，另存不覆盖原图。"""
+    """照片去水印：选一张照片，点「一键去水印」就完事，另存不覆盖原图。
+
+    页面上只有一个执行按钮：没框就整张自动找（含平铺兜底），有框就只动框里。
+    档位、输出目录、GPS、手动百分比都收进「更多选项」，默认收起。
+    """
 
     PRESET_VALUES = {
         "rb": (70.0, 86.0, 28.5, 12.5),
@@ -5457,9 +5461,10 @@ class WatermarkPage(ToolPage):
         t = self.theme
         s = t.s
         self._page_setup(("照片去水印",
-                          "框出水印位置，用四周内容补上；另存新文件，原图不动。"))
-        self.btn_run = CanvasButton(self.header_right, t, "开始处理",
-                                    command=self.start, kind="primary",
+                          "选一张照片，点「一键去水印」：自己找、自己解；"
+                          "解不净会把残留框好，再点一次。"))
+        self.btn_run = CanvasButton(self.header_right, t, "一键去水印",
+                                    command=self.start_once, kind="primary",
                                     icon="edit", height=38, size=9,
                                     bg=t.BG)
         self.btn_run.pack()
@@ -5478,15 +5483,37 @@ class WatermarkPage(ToolPage):
         card = Card(body, t, padding=18)
         card.grid(row=0, column=0, sticky="n", padx=(0, s(8)))
         d = card.body
-        self._section_title(d, "水印位置", "image", "预设不合适就手填百分比")
+        self._section_title(d, "怎么用", "image")
+        tk.Label(d, bg=t.CARD, fg=t.MUTED, font=t.font(9), anchor="w",
+                 justify="left", wraplength=s(300),
+                 text="1. 选照片，点右上「一键去水印」\n"
+                      "2. 解不净会自动把残留框好，再点一次\n"
+                      "3. 只想处理某一块，就在右边预览上拖个框").pack(
+            fill="x", pady=(s(10), 0))
+        self.box_hint = tk.Label(d, text="", bg=t.CARD, fg=t.MUTED,
+                                 font=t.font(8), anchor="w")
+        self.box_hint.pack(fill="x", pady=(s(8), 0))
+        # 平时页面上只有一个执行按钮：档位、输出、GPS、手动区域全收进
+        # 「更多选项」，默认收起（见 _toggle_more）
+        self.btn_more = CanvasButton(d, t, "更多选项",
+                                     command=self._toggle_more, kind="ghost",
+                                     height=32, size=9, padding=12, bg=t.CARD)
+        self.btn_more.pack(anchor="w", pady=(s(12), 0))
+        self._more_open = False
+        self.more_body = tk.Frame(d, bg=t.CARD)
+        md = self.more_body
+        tk.Frame(md, bg=t.BORDER_SOFT, height=1).pack(
+            fill="x", pady=(s(14), s(12)))
+        self._section_title(md, "手动指定区域", "image",
+                            "拖框更直接；这里按预设或百分比指定")
         preset = self.settings.get("wm_preset", "rb")
         self.seg_preset = Segmented(
-            d, t, [("rb", "右下角"), ("lb", "左下角"), ("bottom", "底部整条")],
+            md, t, [("rb", "右下角"), ("lb", "左下角"), ("bottom", "底部整条")],
             value=preset, command=self._apply_preset, bg=t.CARD, padding=10)
         self.seg_preset.pack(anchor="w", pady=(s(12), 0))
 
         default = self.PRESET_VALUES.get(preset, self.PRESET_VALUES["rb"])
-        grid = tk.Frame(d, bg=t.CARD)
+        grid = tk.Frame(md, bg=t.CARD)
         grid.pack(fill="x", pady=(s(14), 0))
         self.vars = {}
         for idx, (key, label, value) in enumerate((
@@ -5508,7 +5535,7 @@ class WatermarkPage(ToolPage):
         grid.grid_columnconfigure(0, weight=1, uniform="wmg")
         grid.grid_columnconfigure(1, weight=1, uniform="wmg")
 
-        opt = tk.Frame(d, bg=t.CARD)
+        opt = tk.Frame(md, bg=t.CARD)
         opt.pack(fill="x", pady=(s(6), 0))
         box = tk.Frame(opt, bg=t.CARD)
         box.pack(side="left", fill="x", expand=True)
@@ -5522,7 +5549,7 @@ class WatermarkPage(ToolPage):
         self.sw_subdir.pack(side="right")
 
         # GPS：拍摄地点默认照原样带过去，转发前想抹掉就打开这个
-        gps_opt = tk.Frame(d, bg=t.CARD)
+        gps_opt = tk.Frame(md, bg=t.CARD)
         gps_opt.pack(fill="x", pady=(s(12), 0))
         tk.Label(gps_opt, text="抹掉 GPS 定位\r\n输出图不带拍摄地点，其余 EXIF 和 ICC 照旧保留",
                  bg=t.CARD, fg=t.TEXT, font=t.font(9), anchor="w",
@@ -5533,57 +5560,27 @@ class WatermarkPage(ToolPage):
                              command=self._gps_toggled)
         self.sw_gps.pack(side="right")
 
-        # 平铺水印：整页印满重复样图（图库图常见），检测会当成“底色误判”拒掉，
-        # 这里改走“估周期 + 分瓦片重建”。
-        tiled_opt = tk.Frame(d, bg=t.CARD)
-        tiled_opt.pack(fill="x", pady=(s(12), 0))
-        tk.Label(tiled_opt, text="平铺水印（整页重复样板）\r\n估出重复周期后整页重建，不管逐块检测能不能认",
-                 bg=t.CARD, fg=t.TEXT, font=t.font(9), anchor="w",
-                 justify="left").pack(side="left")
-        self.sw_tiled = Switch(tiled_opt, t, bg=t.CARD,
-                               value=bool(self.settings.get("wm_tiled",
-                                                            False)),
-                               command=self._tiled_toggled)
-        self.sw_tiled.pack(side="right")
-
-        # 中档：纯 numpy 纹理合成，不用模型，重复纹理比自动几何填充自然
-        pm_opt = tk.Frame(d, bg=t.CARD)
-        pm_opt.pack(fill="x", pady=(s(12), 0))
-        tk.Label(pm_opt, text="纹理合成（中档）\r\n草地/布料/砖墙等重复纹理更自然，不需要模型",
-                 bg=t.CARD, fg=t.TEXT, font=t.font(9), anchor="w",
-                 justify="left").pack(side="left")
-        self.sw_pm = Switch(pm_opt, t, bg=t.CARD,
-                            value=bool(self.settings.get("wm_pm", False))
-                            and not bool(self.settings.get("wm_hq", False)),
-                            command=self._pm_toggled)
-        self.sw_pm.pack(side="right")
-
-        # 高质量开关：只有装了 onnxruntime 且放了模型才能开
-        hq_opt = tk.Frame(d, bg=t.CARD)
-        hq_opt.pack(fill="x", pady=(s(12), 0))
-        tk.Label(hq_opt, text="高质量（LaMa 模型）\r\n水印压在人物/结构上时更自然，每处约 7 秒",
-                 bg=t.CARD, fg=t.TEXT, font=t.font(9), anchor="w",
-                 justify="left").pack(side="left")
+        # 处理方式：一个下拉替掉原来三个开关（平铺 / 纹理合成 / 高质量）。
+        # 它们本来就互斥，而“平铺”在内核里也有兜底（掩膜过三成先试周期
+        # 重建），所以日常用户不需要看见它们。
+        tk.Frame(md, bg=t.BORDER_SOFT, height=1).pack(
+            fill="x", pady=(s(14), s(12)))
+        self._section_title(md, "处理方式", "edit",
+                            "浅色水印一律先反解；这里选“补图”用哪一档")
         self.hq_ready = wlama.available()
-        # 默认就开：几何填充在人像/皮肤上会明显穿帮，LaMa 是质量最好的一档
-        self.sw_hq = Switch(hq_opt, t, bg=t.CARD,
-                            value=bool(self.settings.get("wm_hq",
-                                                         self.hq_ready))
-                            and self.hq_ready,
-                            command=self._hq_toggled)
-        self.sw_hq.pack(side="right")
-        if not self.hq_ready:
-            self.sw_hq.set_enabled(False)
-        # 高质量优先：开着 LaMa 就不让中档同时生效，避免用户以为叠了两层
-        if self.sw_hq.value:
-            self.sw_pm.set(False)
-            self.sw_pm.set_enabled(False)
-        self.hq_hint = tk.Label(d, text=wlama.status_text(), bg=t.CARD,
+        self.seg_method = Segmented(
+            md, t, [("auto", "自动"), ("hq", "LaMa"), ("pm", "纹理"),
+                    ("tiled", "平铺")],
+            value=self._saved_method(), command=self._method_changed,
+            bg=t.CARD, padding=8)
+        self.seg_method.pack(anchor="w", pady=(s(10), 0))
+        self.hq_hint = tk.Label(md, text=wlama.status_text(), bg=t.CARD,
                                 fg=t.MUTED if self.hq_ready else t.FAINT,
-                                font=t.font(8), anchor="w")
-        self.hq_hint.pack(fill="x", pady=(s(4), 0))
+                                font=t.font(8), anchor="w", justify="left",
+                                wraplength=s(300))
+        self.hq_hint.pack(fill="x", pady=(s(6), 0))
 
-        tools_row = tk.Frame(d, bg=t.CARD)
+        tools_row = tk.Frame(md, bg=t.CARD)
         tools_row.pack(fill="x", pady=(s(14), 0))
         CanvasButton(tools_row, t, "按数值添加", command=self._add_from_fields,
                      kind="secondary", height=34, size=9, padding=14,
@@ -5596,33 +5593,23 @@ class WatermarkPage(ToolPage):
                      height=34, size=9, padding=14,
                      bg=t.CARD).pack(side="left", padx=(s(8), 0))
 
-        auto_card = tk.Frame(d, bg=t.CARD)
-        auto_card.pack(fill="x", pady=(s(14), 0))
-        self.btn_light = CanvasButton(
-            auto_card, t, "一键抠浅色水印", command=self.start_light,
-            kind="secondary", height=36, size=10, padding=16, bg=t.CARD)
-        self.btn_light.pack(fill="x")
-        self.btn_light_box = CanvasButton(
-            auto_card, t, "框选去浅色", command=self.start_light_boxes,
-            kind="secondary", height=36, size=10, padding=16, bg=t.CARD)
-        self.btn_light_box.pack(fill="x", pady=(s(8), 0))
-        tk.Label(d, bg=t.CARD, fg=t.MUTED, font=t.font(8), anchor="w",
-                 justify="left", wraplength=s(330),
-                 text="自动找浅黄/浅色水印并反解掉：白底文档整张找，照片只在框里"
-                      "或找到的水印区反解，底下纹理不动；拖过的框会记住，点这里"
-                      "自动套用（“AI生成”这类白字徽标框一次就够）。解不净或不透明"
-                      "的徽标，仍走上面的框选 + 高质量。\r\n"
-                      "整页印满重复样图时开“平铺水印”，其余情况关掉，走自动检测。"
-                 ).pack(fill="x", pady=(s(6), 0))
-        self.box_hint = tk.Label(d, text="区域：0 个（在右边预览上直接拖框）",
-                                 bg=t.CARD, fg=t.MUTED, font=t.font(8),
-                                 anchor="w")
-        self.box_hint.pack(fill="x", pady=(s(10), 0))
+        # 纯几何补图（不认浅色）：深色/不透明水印只走这条。一键去水印
+        # 不碰这种图（框里认不出东西就什么也不做）。
+        self.btn_fill = CanvasButton(
+            md, t, "整块补图（不认浅色）", command=self.start,
+            kind="secondary", height=34, size=9, padding=14, bg=t.CARD)
+        self.btn_fill.pack(fill="x", pady=(s(14), 0))
+        tk.Label(md, bg=t.CARD, fg=t.MUTED, font=t.font(8), anchor="w",
+                 justify="left", wraplength=s(300),
+                 text="深色/不透明水印（框里认不出浅色）才用这个：整块重画，"
+                      "纹理会被重建，处理完记得看一眼。").pack(
+            fill="x", pady=(s(6), 0))
 
         prev_card = Card(body, t, padding=18)
         prev_card.grid(row=0, column=1, sticky="n", padx=(s(8), 0))
         p = prev_card.body
-        self._section_title(p, "预览", "image", "红框罩住的范围会被重画")
+        self._section_title(p, "预览", "image",
+                            "在图上拖框＝只处理框里；不拖就是整张")
         self.canvas = tk.Canvas(p, bg=t.INPUT, height=s(230),
                                 highlightthickness=0, bd=0)
         self.canvas.pack(fill="x", pady=(s(12), 0))
@@ -5675,9 +5662,8 @@ class WatermarkPage(ToolPage):
     def _update_box_hint(self):
         n = len(self.boxes)
         self.box_hint.configure(
-            text=(f"区域：{n} 个（每个水印拖一个框，可以多个；"
-                  "一键抠时会一并整块补掉）"
-                  if n else "区域：0 个（在右边预览上直接拖框，或点上面的预设）"))
+            text=(f"已框 {n} 处 · 再点「一键去水印」只处理这些框"
+                  if n else "未框选 · 点「一键去水印」自动找整张"))
 
     def _add_from_fields(self):
         box = self._box()
@@ -5827,11 +5813,13 @@ class WatermarkPage(ToolPage):
 
     # ------------------------------------------------------------ 预览
     def on_show(self):
-        """切到本页时才真的去列文件。"""
+        """切到本页：列当前照片（首次进页才读盘），顺手把模型会话建好。"""
         if self._photos_cache is None:
             self.refresh_preview()
         else:
             self._redraw()
+        if self.seg_method.value == "hq":
+            self.prewarm_model()
 
     def refresh_preview(self):
         self._photos_cache = self._photos()
@@ -5893,34 +5881,75 @@ class WatermarkPage(ToolPage):
                 rect(box, "#F5B544", width_px=1, tag="box")
 
     # ------------------------------------------------------------ 执行
-    def _hq_toggled(self, value):
-        if value:
-            self.sw_pm.set(False)
-            self.sw_pm.set_enabled(False)
-            self.prewarm_model()
+    def _toggle_more(self):
+        """展开/收起「更多选项」：平时页面上只留一个执行按钮。"""
+        if getattr(self, "_more_open", False):
+            self.more_body.pack_forget()
+            self.btn_more.set_text("更多选项")
         else:
-            self.sw_pm.set_enabled(True)
-        self.settings["wm_hq"] = bool(value)
-        self.settings["wm_pm"] = bool(self.sw_pm.value)
-        save_settings(self.settings)
+            self.more_body.pack(fill="x")
+            self.btn_more.set_text("收起选项")
+        self._more_open = not self._more_open
 
-    def _pm_toggled(self, value):
-        self.settings["wm_pm"] = bool(value)
+    def _saved_method(self):
+        """「处理方式」的初值：优先新键，没有就把三个老开关翻译过来。
+
+        老设置里 wm_hq 默认等于“模型可用”，所以装了 LaMa 的老用户升级后仍
+        是 LaMa 那一档，不会突然掉回几何填充。
+        """
+        pick = self.settings.get("wm_method")
+        if pick in ("auto", "hq", "pm", "tiled"):
+            return pick
+        if self.settings.get("wm_tiled"):
+            return "tiled"
+        if self.settings.get("wm_hq") and wlama.available():
+            return "hq"
+        if self.settings.get("wm_pm"):
+            return "pm"
+        return "auto"
+
+    def _method_changed(self, value):
+        """档位互斥：一个下拉替掉原来三个开关。
+
+        老的三个键照旧写回去（别处还在读），新键 wm_method 作为真相，
+        退回旧版本行为也不会丢。
+        """
+        self.settings["wm_method"] = value
+        self.settings["wm_hq"] = value == "hq"
+        self.settings["wm_pm"] = value == "pm"
+        self.settings["wm_tiled"] = value == "tiled"
         save_settings(self.settings)
+        if value == "hq":
+            self.prewarm_model()
+        self._paint_status()
+
+    def _method(self):
+        """档位 → 补图引擎。浅色水印一律先反解，这里只决定“补”用哪档。"""
+        pick = (self.seg_method.value if getattr(self, "seg_method", None)
+                else "auto")
+        if pick == "hq" and self.hq_ready:
+            return "lama"
+        if pick == "pm":
+            return "patchmatch"
+        return "auto"
 
     def _gps_toggled(self, value):
         self.settings["wm_strip_gps"] = bool(value)
         save_settings(self.settings)
 
-    def _tiled_toggled(self, value):
-        self.settings["wm_tiled"] = bool(value)
-        save_settings(self.settings)
-        self._paint_status()
+    def _lock(self, busy, label="处理中…"):
+        """只有一个执行按钮：忙碌状态统一在这里收和放。"""
+        self.busy = busy
+        self.btn_run.set_text(label if busy else "一键去水印")
+        self.btn_run.set_enabled(not busy)
+        fill = getattr(self, "btn_fill", None)
+        if fill is not None:
+            fill.set_enabled(not busy)
 
     def _route_text(self):
-        """这张图会走哪条路（平铺开关关着就是自动检测）。"""
-        tiled = getattr(self, "sw_tiled", None)
-        if tiled is not None and tiled.value:
+        """这张图会走哪条路（平铺那档绕开检测，其余都自动检测）。"""
+        seg = getattr(self, "seg_method", None)
+        if seg is not None and seg.value == "tiled":
             return "按周期重建平铺"
         return "自动检测"
 
@@ -5952,13 +5981,22 @@ class WatermarkPage(ToolPage):
         except Exception:
             pass
 
-    def on_show(self):
-        """进页就把模型会话建起来（首次加载要几十秒）。"""
-        if self.sw_hq.value:
-            self.prewarm_model()
+    def start_once(self):
+        """一键去水印：没框就整张自动找；有框就只动框里。
+
+        分界就是 self.boxes：手拖过框（或上次自动把残留框好了）表示“只处理
+        这一块”。不是口味问题——拍屏带那例只动框内 left15 0.049 /
+        damage 0.0030，先整页自动再框是 0.22 / 0.0093。
+        """
+        if self.busy:
+            return
+        if self.boxes:
+            self.start_light_boxes()
+        else:
+            self.start_light()
 
     def start_light(self):
-        """一键抠浅色水印：不靠框，自动识别 + 反解。"""
+        """没框时走这条：整张自动识别 + 反解（含平铺兜底）。"""
         if self.busy:
             return
         photos = self._photos_cache
@@ -5970,22 +6008,15 @@ class WatermarkPage(ToolPage):
         out_dir, where, subdir = self._output_plan(photos)
         if out_dir is False:
             return
-        method = ("lama" if self.sw_hq.value
-                  else "patchmatch" if getattr(self, "sw_pm", None)
-                  and self.sw_pm.value else "auto")
-        self.busy = True
+        method = self._method()
         self._last_mode = "light"
         self._cancel = threading.Event()
-        self.btn_light.set_text("处理中…")
-        self.btn_light.set_enabled(False)
-        self.btn_light_box.set_enabled(False)
-        self.btn_run.set_enabled(False)
-        self.app.set_status("正在抠浅色水印…", self.theme.ACCENT)
+        self._lock(True)
+        self.app.set_status("正在找水印…", self.theme.ACCENT)
         total = len(photos)
         cancel = self._cancel
 
-        use_tiled = bool(getattr(self, "sw_tiled", None)
-                         and self.sw_tiled.value)
+        use_tiled = self.seg_method.value == "tiled"
         # 模板学习要一批同款图才有意义，水印台现在一次只处理一张
         learn = False
 
@@ -6033,11 +6064,15 @@ class WatermarkPage(ToolPage):
                          name="watermark-light").start()
 
     def start_light_boxes(self):
-        """框选去浅色水印：只在拖好的框里反解，不跑自动检测，不整块补图。"""
+        """有框时走这条：只动框里，不跑整页自动检测。
+
+        框里是浅色水印就反解；框里只认出不透明的一小块（白字徽标）才整块
+        补——allow_inpaint 只放开这一支，别的一律不重画。
+        """
         if self.busy:
             return
         if not self.boxes:
-            self.app.toast("先在右边预览上拖框选出水印区", "warn")
+            self.app.toast("先在右边预览上拖框选水印区", "warn")
             return
         photos = self._photos_cache
         if photos is None:
@@ -6048,14 +6083,10 @@ class WatermarkPage(ToolPage):
         out_dir, where, subdir = self._output_plan(photos)
         if out_dir is False:
             return
-        self.busy = True
         self._last_mode = "light"
         self._cancel = threading.Event()
-        self.btn_light_box.set_text("处理中…")
-        self.btn_light_box.set_enabled(False)
-        self.btn_light.set_enabled(False)
-        self.btn_run.set_enabled(False)
-        self.app.set_status("正在框选去浅色水印…", self.theme.ACCENT)
+        self._lock(True)
+        self.app.set_status("正在处理框内水印…", self.theme.ACCENT)
         total = len(photos)
         cancel = self._cancel
         boxes = list(self.boxes)
@@ -6070,7 +6101,7 @@ class WatermarkPage(ToolPage):
                     photos, boxes, out_dir=out_dir, cancel=cancel,
                     on_progress=prog, subdir=subdir,
                     strip_gps=bool(self.sw_gps.value),
-                    overwrite=len(photos) == 1)
+                    allow_inpaint=True, overwrite=len(photos) == 1)
             except Exception as exc:
                 result = {"done": 0, "skipped": 0, "total": total,
                           "failed": [(str(exc), str(exc))]}
@@ -6096,25 +6127,12 @@ class WatermarkPage(ToolPage):
             self.settings["wm_" + key] = self.vars[key].get()
         self.settings["wm_subdir"] = bool(self.sw_subdir.value)
         self.settings["wm_strip_gps"] = bool(self.sw_gps.value)
-        self.settings["wm_hq"] = bool(self.sw_hq.value)
-        self.settings["wm_pm"] = bool(getattr(self, "sw_pm", None)
-                                      and self.sw_pm.value)
         save_settings(self.settings)
-        if self.sw_hq.value:
-            method = "lama"
-        elif getattr(self, "sw_pm", None) and self.sw_pm.value:
-            method = "patchmatch"
-        else:
-            method = "auto"
-
-        self.busy = True
+        method = self._method()
         self._last_mode = "box"
         self._cancel = threading.Event()
-        self.btn_run.set_text("处理中…")
-        self.btn_run.set_enabled(False)
-        self.btn_light.set_enabled(False)
-        self.btn_light_box.set_enabled(False)
-        self.app.set_status("正在去水印…", self.theme.ACCENT)
+        self._lock(True, "补图中…")
+        self.app.set_status("正在整块补图…", self.theme.ACCENT)
         total = len(photos)
         cancel = self._cancel
 
@@ -6140,15 +6158,8 @@ class WatermarkPage(ToolPage):
 
     def on_done(self, result, where):
         t = self.theme
-        self.busy = False
         self._cancel = None
-        self.btn_run.set_text("开始处理")
-        self.btn_run.set_enabled(True)
-        self.btn_light.set_text("一键抠浅色水印")
-        self.btn_light.set_enabled(True)
-        if getattr(self, "btn_light_box", None) is not None:
-            self.btn_light_box.set_text("框选去浅色")
-            self.btn_light_box.set_enabled(True)
+        self._lock(False)
         done = result.get("done", 0)
         skipped = result.get("skipped", 0)
         failed = result.get("failed") or []
@@ -6206,7 +6217,7 @@ class WatermarkPage(ToolPage):
             self._redraw()
             parts.append(f"已框出 {len(self.boxes)} 处残留")
             self.app.log(f"已把 {len(self.boxes)} 处残留框在预览上，"
-                         "点「一键抠浅色水印」在框内整块补掉", "info")
+                         "再点一次「一键去水印」只会动这些框", "info")
         text = " · ".join(parts)
         self._paint_status(f"{text} → {where}")
         self.app.log(f"去水印{text}，输出：{where}",

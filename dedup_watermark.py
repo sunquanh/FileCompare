@@ -1889,7 +1889,7 @@ class LightStatus:
     status: str  # "clean" | "partial" | "unchanged" | "rejected"
     detail: str = ""
     # partial 时剩下的可见黄斑（归一化 x0, y0, x1, y1）：界面直接预填成框，
-    # 用户点「框选去浅色」就能在框内重建——全局路径解不动压在字上的笔画。
+    # 用户再点一次「一键去水印」就只动这些框——全局路径解不动压在字上的笔画。
     boxes: list = field(default_factory=list)
 
 
@@ -3650,14 +3650,20 @@ def batch_remove_light_boxes(paths, boxes, out_dir=None, quality: int = 95,
                             subdir: bool = False,
                             strip_gps: bool = False,
                             sens: float = 0.0,
-                            overwrite: bool = False) -> dict:
-    """批量框选去浅色水印：只在用户框里做浅色反解，不跑自动检测，不整块补图。
+                            overwrite: bool = False,
+                            allow_inpaint: bool = False) -> dict:
+    """批量框选去浅色水印：只在用户框里做浅色反解，不跑自动检测。
 
-    每个框走 reconstruct_light（allow_inpaint=False）：先反解，残留小补；
-    框里没水印就不动；框占图超 70% 或平铺水印会被拒。返回格式与
-    batch_remove_light 一致（results 是 [(原路径, 状态, 一句人话)]）。
+    每个框走 reconstruct_light：先反解，残留小补；框里没水印就不动；框占图
+    超 70% 或平铺水印会被拒。返回格式与 batch_remove_light 一致（results 是
+    [(原路径, 状态, 一句人话)]）。
     strip_gps 与另外两个批量入口一致：打开就不拷原文件（拷贝会把 GPS 一起
     带过去），重存一份只抹掉位置的。
+
+    allow_inpaint 只放开“框里只有一小撮认不出来的东西”这一支（白字徽标、
+    不透明 logo）：整块补是唯一能处理它们的办法。反解没解净、残留偏大时
+    仍然只小补——框选这条线的意义就是别动整块画面（拍屏带那例整块补会把
+    damage 从 0.0030 抬到 0.0093，left15 0.05 抬到 0.22）。
     """
     paths = list(paths)
     boxes = as_box_list(boxes) if boxes else []
@@ -3682,11 +3688,23 @@ def batch_remove_light_boxes(paths, boxes, out_dir=None, quality: int = 95,
                 rejected = None
                 for one in boxes:
                     det = detect_light_in_box(arr, one, source="box", sens=sens)
+                    # 只有“认出来的东西不够反解”这一种框才允许整块补。
+                    # reconstruct_light 对同一条件也有一道门，这里先算出来是
+                    # 为了不让 allow_inpaint 顺带放开“残留偏大”那一支。
+                    by0, by1, bx0, bx1 = box_pixels(
+                        one, arr.shape[1], arr.shape[0])
+                    opaque = bool(allow_inpaint and det.found
+                                  and det.mask is not None
+                                  and int(det.mask.sum()) < max(
+                                      200, (by1 - by0) * (bx1 - bx0) * 0.02))
                     fixed, action, detail = reconstruct_light(
-                        fixed, one, det=det, allow_inpaint=False, sens=sens)
+                        fixed, one, det=det, allow_inpaint=opaque, sens=sens)
                     if action == "rejected":
                         rejected = detail
                         notes.append(f"框已拒绝：{detail}")
+                    elif action == "inpaint-opaque":
+                        cleaned = True
+                        notes.append(f"框：{detail}")
                     elif action in ("unblend", "fill"):
                         cleaned = True
                         notes.append(f"框：{detail}")
