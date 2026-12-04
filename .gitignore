@@ -224,6 +224,7 @@ __marimo__/
 tests/*
 !tests/test_moire.py
 !tests/test_watermark_plus.py
+!tests/test_white_mark.py
 models/
 Dedup便携版/
 .tmp_wm_odbpa84d/
