@@ -2459,6 +2459,94 @@ def undo_light_in_box(rgb, box, tint=None, ref=None, strength=1.0, sens=0.0,
     return fixed, mask, residual
 
 
+_WHITE_REF = np.asarray((255.0, 255.0, 255.0), dtype=np.float32)
+
+
+def _white_mark_mask(arr, box, det):
+    """框里“白色/浅灰半透明字”的笔画掩膜；框里不是白字时返回 None。
+
+    白字压在有纹理的照片上（草地、头发、衣服）时，光反解那条线按色表
+    参考色（黄/粉/蓝）算，分不出白字：检测只盖到笔画的一小撮（实测一张
+    人像的“测试水印”只有 3.6% 的笔画进掩膜），反解也解不净。这里换个
+    问法——白字 = “比底色亮、近乎无色、细笔画”，用白参考逐像素估 α，
+    迭代几轮把底色铺出来再挑笔画；铺底时把笔画外沿的抗锯齿带也算未知
+    （外扩 3），否则取到的“底色”本身已经掺了白，α 会被低估、字心留淡影。
+    最后外扩 5 像素交给 LaMa 按像素补：只换掉笔画，四周纹理不动。
+    """
+    height, width = arr.shape[:2]
+    y0, y1, x0, x1 = box_pixels(box, width, height)
+    if (y1 - y0) < 12 or (x1 - x0) < 12:
+        return None
+    if det.mask is None or not det.mask.any():
+        return None
+    crop = arr[y0:y1, x0:x1].astype(np.float32)
+    seed = det.mask[y0:y1, x0:x1]
+    got = None
+    for _ in range(3):
+        bg, _ = _box_blur_known(crop, ~_grow_mask(seed, 3), 10)
+        bg = np.asarray(bg, dtype=np.float32)
+        d = _WHITE_REF - bg
+        alpha = np.clip(np.sum((crop - bg) * d, axis=2)
+                        / np.maximum(np.sum(d * d, axis=2), 1.0), 0.0, 0.98)
+        mx, mn = crop.max(axis=2), crop.min(axis=2)
+        chroma = mx - mn
+        chroma_bg = bg.max(axis=2) - bg.min(axis=2)
+        luma = np.tensordot(crop, _LUMA_WEIGHTS, axes=([2], [0]))
+        luma_bg = np.tensordot(bg, _LUMA_WEIGHTS, axes=([2], [0]))
+        # 三条判据缺一不可：
+        # * 亮度比的是“当地底色”而不是固定值：白字压在深色头发上时像素亮度
+        #   只有 111，拿 130 当门会把压在头发上的那个字整个漏掉（实测“测试
+        #   水印”的“印”字漏了，补完只剩它一个还站着）。
+        # * 颜色比底色“淡”：白字盖到哪里，那里就变淡；亮面反光（蓝裙子上的
+        #   一道高光）本身就带色，靠这一条排掉。
+        # * α 封顶 0.55：半透明白字落在这一档，不透明的白（衣服、云）不动。
+        cand = ((alpha > 0.04) & (alpha < 0.55) & (chroma < 45.0)
+                & (chroma < chroma_bg - 4.0) & (luma > luma_bg + 8.0))
+        # 超过框的两成不是字，是整块亮面（白衣服、天空）
+        if float(cand.mean()) > 0.20:
+            return None
+        cand = _thin_strokes(cand)
+        if not cand.any() or _stroke_density(cand) < 0.9:
+            return None
+        if float(cand.mean()) > 0.20:
+            return None
+        seed = _grow_mask(cand, 2)
+        got = cand
+    if got is None:
+        return None
+    # 笔画密度是这道门的主判据：真字是连成条的（实测这种白字 0.98~0.99），
+    # 照片里的高光/纹理选出来的是散点（0.0~0.5）。不能拿“和检测掩膜重叠”
+    # 当判据：检测投的色系（黄/粉）挑的是笔画里偏色的那一张，白参考挑的是
+    # 近乎无色的那一张，两张本来就不重合（实测左字重叠不到一半）。
+    if _stroke_density(got) < 0.9:
+        return None
+    if float(got.mean()) < 0.03:
+        return None
+    # 外扩 5 像素再交出去：笔画边缘是半透明的抗锯齿带，比笔画本体淡一截，
+    # 选不进来；只扩 3 时补完还会剩一圈白边，几乎能看出字（实测扩 5 才干净）
+    full = np.zeros((height, width), dtype=bool)
+    full[y0:y1, x0:x1] = _grow_mask(got, 5)
+    return full
+
+
+def _inpaint_white_marks(arr, mask, method="auto"):
+    """白字笔画交给 LaMa 按像素补；没模型 / 选了几何档位时返回 None。
+
+    LaMa 的 inpaint_mask 吃像素掩膜（不是框），所以补出来的只有笔画本身，
+    没有整块补图那种矩形接缝。几何档位（反射/条纹/纹理/平滑）只能按框补，
+    用不了笔画掩膜，直接放弃、退回原来的小补。
+    """
+    if method in ("smooth", "patchmatch", "strip", "strip_v", "mirror"):
+        return None
+    try:
+        import dedup_watermark_lama as lama
+        if lama.model_path() is None:
+            return None
+        return lama.inpaint_mask(arr, mask)
+    except Exception:
+        return None
+
+
 def reconstruct_light(arr, box, det=None, method="auto", allow_inpaint=True,
                       source="box", sens=0.0):
     """重建决策：检测和重建之间唯一的分叉点。
@@ -2514,9 +2602,20 @@ def reconstruct_light(arr, box, det=None, method="auto", allow_inpaint=True,
         if det.source == "box":
             return unchanged, "none", "框里只有底色，未找到水印"
         return unchanged, "none", "已由自动抠处理"
+    frac = float(residual.sum()) / max(float(det.mask.sum()), 1.0)
+    # 白字水印（白色/浅灰半透明字压在有纹理的照片上）：光反解按色表参考色
+    # 算，解不净（实测一张人像里两处“测试水印”：残留 88%/158%，只改了 3
+    # 千像素，画面上的字还在，却报 clean）。这类改走“白字笔画掩膜 + LaMa
+    # 按像素补”，只换掉笔画本身；没模型或选了几何档位时退回原来的小补。
+    if det.source == "box" and residual.any() and frac > 0.3:
+        white = _white_mark_mask(arr, box, det)
+        if white is not None:
+            filled = _inpaint_white_marks(arr, white, method)
+            if filled is not None:
+                return (filled, "inpaint-white",
+                        f"白字水印已按笔画补掉（{int(white.sum()):,} 像素）")
     if not residual.any():
         return fixed, "unblend", "反解干净"
-    frac = float(residual.sum()) / max(float(det.mask.sum()), 1.0)
     if frac <= 0.30:
         return (_nearest4_fill(fixed, _grow_mask(residual, 1)), "fill",
                 f"反解后残留 {frac:.0%}，已小补")
@@ -3126,7 +3225,7 @@ def _clean_light_core(rgb: np.ndarray, sens: float = 0.0):
         for det in dets:
             fixed, action, _detail = reconstruct_light(
                 out, det.box, det=det, allow_inpaint=False, sens=sens)
-            if action in ("unblend", "fill"):
+            if action in ("unblend", "fill", "inpaint-white"):
                 out = fixed
                 changed += 1
         if not changed:
@@ -3524,7 +3623,7 @@ def remove_light_file(src, dst=None, quality: int = 95, boxes=None,
         elif action == "inpaint-residual":
             partial = detail
             box_notes.append(f"框：{detail}")
-        elif action == "inpaint-opaque":
+        elif action in ("inpaint-opaque", "inpaint-white"):
             cleaned = True
             box_notes.append(f"框：{detail}")
         elif action in ("unblend", "fill"):
@@ -3707,7 +3806,7 @@ def batch_remove_light_boxes(paths, boxes, out_dir=None, quality: int = 95,
                     if action == "rejected":
                         rejected = detail
                         notes.append(f"框已拒绝：{detail}")
-                    elif action in ("unblend", "fill"):
+                    elif action in ("unblend", "fill", "inpaint-white"):
                         cleaned = True
                         notes.append(f"框：{detail}")
                     # action "none"：框里没水印，不记
