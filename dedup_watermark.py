@@ -2425,6 +2425,17 @@ def undo_light_in_box(rgb, box, tint=None, ref=None, strength=1.0, sens=0.0,
     full, _ = _projections(smooth, bg, ref)
     alpha = np.clip(full / norm, 0.0, 0.6) * float(strength)
     alpha[~sub] = 0.0
+    # 整块底色门：真水印是压在上的一小块（笔画/带），框里总有大片纸面
+    # （投影≈ 0）——实测真水印框只有 30~39% 的像素被推离纸面色；而一整片
+    # 淡蓝/淡黄底会把框里 55~72% 的像素一起推离。只把底色压平不算清掉
+    # 水印（实测一张屏摄图的淡蓝角落：反解只改 3.7% 的像素、却报 clean）。
+    # 报 clean 会让框选路线把这个框当成处理成功，换一张别的水印图也不
+    # 退回整张找。只在用户框上判：网格格子是自动切的，一键抠不受影响。
+    if source == "box":
+        if not bool(np.any(alpha > 0.02)):
+            return unchanged, empty, empty
+        if float((full > 0.02 * norm).mean()) > 0.5:
+            return unchanged, empty, empty
     denom = np.clip(1.0 - alpha, 0.05, 1.0)
     fixed_crop = crop.copy()
     for ch in range(3):
@@ -2498,7 +2509,10 @@ def reconstruct_light(arr, box, det=None, method="auto", allow_inpaint=True,
     fixed, mask2, residual = undo_light_in_box(arr, box, tint=det.tint,
                                                sens=sens, source=det.source)
     if not mask2.any():
-        # 探时有、解时没了：水印已被自动抠处理掉，不硬补
+        # 探时有、解时没了：水印已被自动抠处理掉（网格），不硬补；用户框
+        # 则只是框里纯底色，视频高一点也没用，直接报没找到
+        if det.source == "box":
+            return unchanged, "none", "框里只有底色，未找到水印"
         return unchanged, "none", "已由自动抠处理"
     if not residual.any():
         return fixed, "unblend", "反解干净"
