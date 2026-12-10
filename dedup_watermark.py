@@ -2460,14 +2460,18 @@ def undo_light_in_box(rgb, box, tint=None, ref=None, strength=1.0, sens=0.0,
 
 
 _WHITE_REF = np.asarray((255.0, 255.0, 255.0), dtype=np.float32)
-# 白字掩膜至少要盖住这么多“像白字笔画”的像素才准补（其余情况宁可不动）。
-# 门限是实测定的：合成样例（草地/天空 + 白字 α0.35~0.5）覆盖率 0.97~1.00；
-# 真实人像里压在浅色手臂皮肤上的那处 0.62~0.68（补完留条纹，就是它）。
-_WHITE_COVER_MIN = 0.88
 # 补完之后框里还能认出这么多（相对补前）白字笔画，就当成“盖不全”：补出来
 # 的就是半截字加条纹，回退不身子。实测同一张人像：左侧（压在草地/头发上）
 # 补完剩 6%，右侧（压在浅色皮肤上）剩 17%——后者就是用户看到的条纹。
+# （补前那道“覆盖率”门限删了：bench 与真实样本上一共只触发过 2 次，覆盖率
+# 都是 0.9998~0.9999，从没拒过任何一次，是死代码。真正拦下右侧那处的是这
+# 道补后残留门。）
 _WHITE_LEFTOVER_MAX = 0.10
+# 残留比这个少就不值得再补一遍：人眼看不出，但多补一遍要十几秒。实测左侧
+# 那处 6% 的残留就是“字没了、还留一点淡影”，2% 后基本看不见。
+_WHITE_RETRY_MIN = 0.03
+# 没有模型时要把话说到能照着做：模型文件名和该放的目录。
+_WHITE_MODEL_HINT = "没装 LaMa 模型（把 lama_fp32.onnx 放进 models 文件夹）"
 
 
 def _white_candidates(crop, seed, cycles=3, luma_gain=8.0):
@@ -2483,7 +2487,7 @@ def _white_candidates(crop, seed, cycles=3, luma_gain=8.0):
       本身就带色，靠这一条排掉。
     * α 封顶 0.55：半透明白字落在这一档，不透明的白（衣服、云）不动。
     luma_gain 是“比当地底色亮多少”这条门限：造掩膜用 8（宁可少选，不碰
-    反光和淡色纹理）；量“漏了多少”时用 4（更敏感，见 _white_mark_mask）。
+    反光和淡色纹理）。
     """
     got = None
     raw_frac = 0.0
@@ -2509,49 +2513,70 @@ def _white_candidates(crop, seed, cycles=3, luma_gain=8.0):
 
 
 def _white_mark_mask(arr, box, det):
-    """框里“白色/浅灰半透明字”的笔画掩膜，以及它盖住了多少。
-
-    返回 (掩膜, 覆盖率)；框里不是白字时 (None, 0.0)。
+    """框里“白色/浅灰半透明字”的笔画掩膜；框里不是白字时返回 None。
 
     白字压在有纹理的照片上（草地、头发、衣服）时，光反解那条线按色表参考色
     （黄/粉/蓝）算，分不出白字：检测只盖到笔画的一小撮（实测一张人像的
     “测试水印”只有 3.6% 的笔画进掩膜），反解也解不净。这里换个问法——白字
     = “比底色亮、近乎无色、细笔画”，用白参考逐像素估 α，迭代几轮把底色铺
     出来再挑笔画；铺底时把笔画外沿的抗锯齿带也算未知（外扩 3）。最后外扩
-    5 像素交给 LaMa 按像素补：只换掉笔画，四周纹理不动。
-
-    覆盖率是本轮加的门：拿更敏感的判据（亮 4 就够）再找一遍“像白字笔画”的
-    像素，落在外扩掩膜之外的算没盖住。盖不全时硬补就是“字补掉一半、剩下的
-    变成条纹”，宁可整块不动、把话说明白（见 reconstruct_light 的白字分支）。
+    5 像素交给 LaMa 按像素补：只换掉笔画，四周纹理不动。盖没盖全不在这里判，
+    交给补后残留那道门（见 reconstruct_light 的白字分支）。
     """
     height, width = arr.shape[:2]
     y0, y1, x0, x1 = box_pixels(box, width, height)
     if (y1 - y0) < 12 or (x1 - x0) < 12:
-        return None, 0.0
+        return None
     if det.mask is None or not det.mask.any():
-        return None, 0.0
+        return None
     crop = arr[y0:y1, x0:x1].astype(np.float32)
     got, raw_frac = _white_candidates(crop, det.mask[y0:y1, x0:x1])
     # 超过框的两成不是字，是整块亮面（白衣服、天空）
     if got is None or raw_frac > 0.20:
-        return None, 0.0
+        return None
     # 笔画密度是这道门的主判据：真字是连成条的（实测这种白字 0.98~0.99），
     # 照片里的高光/纹理选出来的是散点（0.0~0.5）。不能拿“和检测掩膜重叠”
     # 当判据：检测投的色系（黄/粉）挑的是笔画里偏色的那一张，白参考挑的是
     # 近乎无色的那一张，两张本来就不重合（实测左字重叠不到一半）。
-    if _stroke_density(got) < 0.9 or float(got.mean()) < 0.03:
-        return None, 0.0
+    if _stroke_density(got) < 0.9:
+        return None
+    if float(got.mean()) < 0.03:
+        # 网格检测给的框是一整格（比字大几倍），占比天然就低；那种情况下
+        # 改看绝对像素数，否则一键抠永远进不了白字路径
+        if det.source != "grid" or int(got.sum()) < 600:
+            return None
     # 外扩 5 像素再交出去：笔画边缘是半透明的抗锯齿带，比笔画本体淡一截，
     # 选不进来；只扩 3 时补完还会剩一圈白边，几乎能看出字（实测扩 5 才干净）
     core = _grow_mask(got, 5)
-    extra, _ = _white_candidates(crop, core, cycles=1, luma_gain=4.0)
-    missed = 0.0
-    if extra is not None:
-        missed = float((extra & ~_grow_mask(core, 2)).sum())
-    cover = float(core.sum()) / max(float(core.sum()) + missed, 1.0)
     full = np.zeros((height, width), dtype=bool)
     full[y0:y1, x0:x1] = core
-    return full, cover
+    return full
+
+
+def _white_widen(filled, box, mask):
+    """把“补完还认得出”的笔画加进掩膜，返回新掩膜；没东西可加时返回 None。
+
+    残留门的判据和这里量的是同一套（亮 8、α 0.04~0.55、比底色淡、细笔画），
+    所以“补完还剩多少”和“再补哪些”是同一批像素，不会各算各的。只扩不
+    缩：旧掩膜原样保留，新增部分外扩 5 像素再交出去（和主掩膜同一口径）。
+
+    为什么不在原图上拿敏感判据（亮 4）重取一遍：那一遍选出来的是散点，被
+    密度门（0.9）挡下；而补后残留的笔画对比度反而更高（周围已经是补出来的
+    平滑底色），原判据就够。实测人像：左侧 6%→2%，右侧 17%→7%。
+    """
+    height, width = filled.shape[:2]
+    y0, y1, x0, x1 = box_pixels(box, width, height)
+    crop = filled[y0:y1, x0:x1].astype(np.float32)
+    got, _ = _white_candidates(crop, np.zeros(crop.shape[:2], dtype=bool),
+                               cycles=1)
+    if got is None:
+        return None
+    add = np.zeros((height, width), dtype=bool)
+    add[y0:y1, x0:x1] = _grow_mask(got, 5)
+    fresh = add & ~mask
+    if int(fresh.sum()) < max(30, int(mask.sum()) * 0.005):
+        return None
+    return mask | add
 
 
 def _white_stroke_px(arr, box, seed=None):
@@ -2588,6 +2613,54 @@ def _inpaint_white_marks(arr, mask, method="auto"):
         return None, "error"
 
 
+def _white_fill(arr, box, det, method="auto"):
+    """白字按笔画补：常规掩膜 → 补 → 量残留；超门限就拿敏感判据再补一次。
+
+    返回 (结果图 | None, action, detail)。框里不是白字时三个都是 None，调用方
+    接着走原来的分支；返回 None + white-partial / white-needs-inpaint 表示没动，
+    调用方要把原图交回去，不能记成已清。
+
+    为什么要重试：压在浅皮肤上的白字对比度低，常规判据（亮 8）只圈到一部分，
+    直接补就是半截字加条纹，只能整块回退。放宽到亮 4 再取一遍，多数淡笔画就
+    进来了；仍旧不行才回退说清楚。
+    """
+    white = _white_mark_mask(arr, box, det)
+    if white is None:
+        return None, None, None
+    before_px = _white_stroke_px(arr, box)
+    filled, why = _inpaint_white_marks(arr, white, method)
+    if filled is None:
+        need = {"method": "当前选了几何补图档位",
+                "model": _WHITE_MODEL_HINT}.get(why, "补图失败")
+        return (None, "white-needs-inpaint",
+                f"白字水印要按笔画补图，{need}，未改动；"
+                "请用「更多选项 → 整块补图」")
+    after_px = _white_stroke_px(filled, box)
+    used, note = white, ""
+    if before_px and after_px > before_px * _WHITE_RETRY_MIN:
+        wide = _white_widen(filled, box, white)
+        if wide is not None and int(wide.sum()) > int(white.sum()):
+            again, _why = _inpaint_white_marks(arr, wide, method)
+            if again is not None:
+                after2 = _white_stroke_px(again, box)
+                if not before_px or after2 <= before_px * _WHITE_LEFTOVER_MAX:
+                    return (again, "inpaint-white",
+                            f"白字水印已按笔画补掉（{int(wide.sum()):,} 像素，"
+                            "掩膜放宽判据重试）")
+                if after2 < after_px:
+                    filled, after_px, used = again, after2, wide
+                    note = "，放宽判据重试后"
+    if before_px and after_px > before_px * _WHITE_LEFTOVER_MAX:
+        return (None, "white-partial",
+                f"补完还剩 {after_px / before_px:.0%} 的白字笔画"
+                "（掩膜盖不全），已回退未改动；"
+                "请用「更多选项 → 整块补图」")
+    pct = after_px / before_px if before_px else 0.0
+    tail = f"，框里还剩 {pct:.0%} 淡影" if pct > _WHITE_RETRY_MIN else ""
+    return (filled, "inpaint-white",
+            f"白字水印已按笔画补掉（{int(used.sum()):,} 像素{note}{tail}）")
+
+
 def reconstruct_light(arr, box, det=None, method="auto", allow_inpaint=True,
                       source="box", sens=0.0):
     """重建决策：检测和重建之间唯一的分叉点。
@@ -2600,6 +2673,8 @@ def reconstruct_light(arr, box, det=None, method="auto", allow_inpaint=True,
       （allow_inpaint=False 时原样返回，action "none"）；
     - 反解后无残留 → ("unblend", "反解干净")；
     - 残留 ≤30% → 小补残影 ("fill", "反解后残留 X%，已小补")；
+    - 残留 >30% 且是白字 → 按笔画补 ("inpaint-white")；盖不全/没模型时
+      "white-partial" / "white-needs-inpaint"，原样返回；
     - 残留 >30% → 整块补 ("inpaint-residual", ...)，纹理被重建；
     - 框占图超 70%（undo 内部拒掉）→ ("rejected", "框过大，不处理")。
     返回 (fixed, action, detail)：action 是 unblend / fill /
@@ -2650,34 +2725,12 @@ def reconstruct_light(arr, box, det=None, method="auto", allow_inpaint=True,
     # 算，解不净（实测一张人像里两处“测试水印”：残留 88%/158%，只改了 3
     # 千像素，画面上的字还在，却报 clean）。这类改走“白字笔画掩膜 + LaMa
     # 按像素补”，只换掉笔画本身；没模型或选了几何档位时退回原来的小补。
-    if det.source == "box" and residual.any() and frac > 0.3:
-        white, cover = _white_mark_mask(arr, box, det)
-        if white is not None:
-            # 掩膜盖不全时宁可整块不动：硬补的结果是笔画补掉一半、剩下的
-            # 变成条纹，比不补更难交代（实测人像右侧那处压在浅色皮肤上，
-            # 覆盖率 0.62~0.68）。如实报部分处理，指针给到整块补图。
-            if cover < _WHITE_COVER_MIN:
-                return (unchanged, "white-partial",
-                        f"白字只认出 {cover:.0%}，硬补会留条纹，未改动；"
-                        "请用「更多选项 → 整块补图」")
-            filled, why = _inpaint_white_marks(arr, white, method)
-            if filled is None:
-                need = {"method": "当前选了几何补图档位",
-                        "model": "没装 LaMa 模型"}.get(why, "补图失败")
-                return (unchanged, "white-needs-inpaint",
-                        f"白字水印要按笔画补图，{need}，未改动；"
-                        "请用「更多选项 → 整块补图」")
-            # 补完再量一遍：剩的笔画比盖不全会直接表现在画面上（半截字 +
-            # 条纹）。宁可变回原样、如实说没成，也不留一个“看着像字”的结果。
-            before_px = _white_stroke_px(arr, box)
-            after_px = _white_stroke_px(filled, box)
-            if before_px and after_px > before_px * _WHITE_LEFTOVER_MAX:
-                return (unchanged, "white-partial",
-                        f"补完还剩 {after_px / before_px:.0%} 的白字笔画"
-                        "（掩膜盖不全），已回退未改动；"
-                        "请用「更多选项 → 整块补图」")
-            return (filled, "inpaint-white",
-                    f"白字水印已按笔画补掉（{int(white.sum()):,} 像素）")
+    # 一键抠的网格检测（source="grid"）也走这条：照片上不拖框就只能靠它，
+    # 整图护栏（并集占比）在更前面，纹理多的照片进不来这里。
+    if det.source in ("box", "grid") and residual.any() and frac > 0.3:
+        filled, action, detail = _white_fill(arr, box, det, method)
+        if action is not None:
+            return (unchanged if filled is None else filled), action, detail
     if not residual.any():
         return fixed, "unblend", "反解干净"
     if frac <= 0.30:

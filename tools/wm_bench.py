@@ -126,6 +126,60 @@ def _stamp(img_arr, text, alpha, color, positions, size=64):
     return np.asarray(out.convert("RGB")), mask > 0
 
 
+def _photo_shadow(width=800, height=600, seed=9, dark_luma=42, grain=9.0):
+    """照片底 + 一块深色区（发丝/阴影）+ 草叶纹理。
+
+    白字横跨这块深色区时，一个参考色套不住两边：剩下半边的字还在。实测
+    合成白字在平滑底上反解残留 0%，永远进不到白字分支；加这块深色区后
+    残留 0.40~0.46，和真照片（88%/158%）同一量级，白字路径才算被真的
+    测到。
+    """
+    rng = np.random.default_rng(seed)
+    yy = np.linspace(0, 1, height)[:, None]
+    xx = np.linspace(0, 1, width)[None, :]
+    arr = np.zeros((height, width, 3), np.float32)
+    arr[..., 0] = 66 + 24 * yy
+    arr[..., 1] = 92 + 26 * xx
+    arr[..., 2] = 54 + 10 * yy
+    arr += rng.normal(0, grain, arr.shape)
+    img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
+    d = ImageDraw.Draw(img)
+    d.rectangle([100, 0, 210, height],
+                fill=(dark_luma, dark_luma + 8, dark_luma - 6))
+    for _ in range(200):
+        x = int(rng.integers(0, width))
+        y = int(rng.integers(0, height))
+        d.line([(x, y), (x + int(rng.integers(-2, 3)),
+                         y + int(rng.integers(-20, -8)))],
+               fill=(int(rng.integers(20, 50)), int(rng.integers(28, 58)),
+                     int(rng.integers(18, 40))), width=2)
+    return np.asarray(img.filter(ImageFilter.GaussianBlur(0.5)))
+
+
+def _stamp_white(img_arr, text, alpha, positions, size=48, color=(255, 255, 255),
+                 edge=(200, 170, 90)):
+    """压半透明白字（真值 = 叠加层的 α），返回 (带字图, 字掩膜)。
+
+    edge 给了就在字往右、往下一像素再压一层偏色（模拟真照片上的色边）：
+    检测层靠这圈偏色认出“这里有字”，没有它检测层常常完全找不到，白字
+    路径根本进不去。
+    """
+    height, width = img_arr.shape[:2]
+    layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    f = _font(size)
+    a = int(round(alpha * 255))
+    for x, y in positions:
+        if edge is not None:
+            d.text((x + 1, y), text, font=f,
+                   fill=(edge[0], edge[1], edge[2], a))
+        d.text((x, y), text, font=f, fill=(color[0], color[1], color[2], a))
+    base = Image.fromarray(img_arr).convert("RGBA")
+    out = Image.alpha_composite(base, layer)
+    mask = np.asarray(layer)[..., 3] > 0
+    return np.asarray(out.convert("RGB")), mask
+
+
 def _stamp_band(img_arr, center, length, thick, angle_deg, color, alpha):
     """在图上叠一整条实心斜带（不是笔画），返回 (带水印图, 带掩膜)。
 
@@ -192,6 +246,16 @@ def _screen_transform(arr, seed):
     img = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
     img = img.filter(ImageFilter.GaussianBlur(0.6))
     return np.asarray(img)
+
+
+def _mask_box(mask, width, height, pad=20):
+    """真值外接框 → 归一化框（外扩 pad，模拟用户手拖那一下）。"""
+    rows = np.flatnonzero(mask.any(axis=1))
+    cols = np.flatnonzero(mask.any(axis=0))
+    return (max(0, int(cols[0]) - pad) / width,
+            max(0, int(rows[0]) - pad) / height,
+            min(width, int(cols[-1]) + 1 + pad) / width,
+            min(height, int(rows[-1]) + 1 + pad) / height)
 
 
 def make_fixtures(out_dir):
@@ -307,6 +371,17 @@ def make_fixtures(out_dir):
                 min(1200, int(rows[-1]) + 25) / 1200.0)
     save("doc_slate_band", arr, mask, clean, "doc", box=band_box,
          note="暖纸上灰蓝实心带 α=0.60，框=真值外接框外扩 24px")
+
+    # 9b. 照片 + 半透明白字：白字路径（按笔画补）的唯一带真值用例。
+    #     底色是低色度草（chroma≈40），饱和绿上只有 α≥0.5 才能把色度压到
+    #     45 以下，会钉出“只认强白字”的错结论，见 tests/test_white_mark.py。
+    #     框取真值外接框外扩 20px，与真实用例同一口径。
+    clean = _photo_shadow()
+    arr, mask = _stamp_white(clean, "WATERMARK", 0.30, [(120, 300)], size=48)
+    save("photo_white_text", arr, mask, clean, "photo",
+         box=_mask_box(mask, 800, 600, 20),
+         note="半透明白字 α=0.30 横跨深色区（反解残留 40%），框=真值外接框"
+              "外扩 20px（需要 LaMa 模型）")
 
     # 10~12. 干净样本（假阳性探测：改动必须是 0）
     clean = _doc(seed=17)

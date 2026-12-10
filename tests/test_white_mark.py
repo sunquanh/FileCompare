@@ -82,8 +82,7 @@ def _stamp(clean, alpha=0.3, color=(255, 255, 255), text="WATERMARK",
 
 def _mask_of(arr, box):
     det = W.detect_light_in_box(arr, box, source="box")
-    mask, cover = W._white_mark_mask(arr, box, det)
-    return det, mask, cover
+    return det, W._white_mark_mask(arr, box, det)
 
 
 class TestWhiteMaskGates(unittest.TestCase):
@@ -91,15 +90,13 @@ class TestWhiteMaskGates(unittest.TestCase):
 
     def test_synthetic_white_text_found_and_covered(self):
         # 草地 + 半透明白字 α0.3（跟真照片实测的 α p50≈0.25 一档）：掩膜要
-        # 盖住九成以上真字像素、覆盖率达标，而且只占框里一小块
+        # 盖住九成以上真字像素，而且只占框里一小块
         arr, box, truth = _stamp(_grass(), 0.3, edge=(200, 170, 90))
-        det, mask, cover = _mask_of(arr, box)
+        det, mask = _mask_of(arr, box)
         self.assertTrue(det.found, "检测层没认出框里有东西，白字路径根本进不去")
         self.assertIsNotNone(mask, "合成白字应当认出来")
         hit = float((mask & truth).sum()) / max(float(truth.sum()), 1.0)
         self.assertGreaterEqual(hit, 0.90, f"真字只盖住 {hit:.0%}")
-        self.assertGreaterEqual(cover, W._WHITE_COVER_MIN,
-                               f"覆盖率 {cover:.2f} 没过门限")
         frac = float(mask.mean())
         self.assertGreater(frac, 0.01)
         self.assertLess(frac, 0.20, "掩膜超过框的两成，那不是字")
@@ -107,20 +104,19 @@ class TestWhiteMaskGates(unittest.TestCase):
     def test_opaque_white_rejected(self):
         # α=1 是不透明的白（衣服、徽标），补它等于挖洞：不动
         arr, box, _ = _stamp(_grass(), 1.0)
-        _, mask, cover = _mask_of(arr, box)
+        _, mask = _mask_of(arr, box)
         self.assertIsNone(mask)
-        self.assertEqual(cover, 0.0)
 
     def test_faint_white_rejected(self):
         # α=0.05 连肉眼都勉强，补它只会把纹理抹平
         arr, box, _ = _stamp(_grass(), 0.05)
-        _, mask, _ = _mask_of(arr, box)
+        _, mask = _mask_of(arr, box)
         self.assertIsNone(mask)
 
     def test_colored_text_rejected(self):
         # 有色字（淡黄）不是白字，白参考反解分不出它，别抢反解那条路
         arr, box, _ = _stamp(_grass(), 0.3, color=(250, 240, 150))
-        _, mask, _ = _mask_of(arr, box)
+        _, mask = _mask_of(arr, box)
         self.assertIsNone(mask)
 
     def test_speckles_rejected(self):
@@ -132,39 +128,21 @@ class TestWhiteMaskGates(unittest.TestCase):
             y = int(rng.integers(240, 400))
             x = int(rng.integers(20, 640))
             speck[y:y + 3, x:x + 3] = [250, 248, 245]
-        _, mask, _ = _mask_of(speck, (0.02, 0.5, 0.98, 0.85))
+        _, mask = _mask_of(speck, (0.02, 0.5, 0.98, 0.85))
         self.assertIsNone(mask)
 
     def test_large_bright_patch_rejected(self):
         # 整块亮面（白衣服、天空）不是字：占框两成以上直接拒
         clean = _grass().astype(np.int16)
         bright = np.clip(clean + 90, 0, 255).astype(np.uint8)
-        _, mask, _ = _mask_of(bright, (0.05, 0.1, 0.95, 0.9))
+        _, mask = _mask_of(bright, (0.05, 0.1, 0.95, 0.9))
         self.assertIsNone(mask)
 
     def test_small_text_not_mistaken(self):
         # 两三个像素宽的细字：选出来的是散点（密度不够），宁可走回原来的路
         arr, box, _ = _stamp(_grass(), 0.3, text="TEST", size=12)
-        _, mask, _ = _mask_of(arr, box)
+        _, mask = _mask_of(arr, box)
         self.assertIsNone(mask)
-
-    def test_cover_counts_missed_strokes(self):
-        # 覆盖率是把“更敏感判据还能找出、但不在掩膜里”的笔画算成没盖住：
-        # 把一半字盖成“已知”以外，覆盖率就该掉下来
-        arr, box, truth = _stamp(_grass(), 0.3, edge=(200, 170, 90))
-        _, mask, cover = _mask_of(arr, box)
-        self.assertGreaterEqual(cover, W._WHITE_COVER_MIN)
-        y0, y1, x0, x1 = W.box_pixels(box, WIDTH, HEIGHT)
-        crop = arr[y0:y1, x0:x1].astype(np.float32)
-        core = mask[y0:y1, x0:x1]
-        # 只把左半边的笔画当“已盖住”，右半边必然算漏
-        half = core.copy()
-        half[:, : core.shape[1] // 2] = False
-        extra, _ = W._white_candidates(crop, half, cycles=1, luma_gain=4.0)
-        missed = float((extra & ~W._grow_mask(half, 2)).sum())
-        partial = float(half.sum()) / max(float(half.sum()) + missed, 1.0)
-        self.assertLess(partial, cover, "半张掩膜的覆盖率不该高于整张")
-        self.assertLess(partial, W._WHITE_COVER_MIN)
 
 
 class TestWhiteDecision(unittest.TestCase):
@@ -218,6 +196,69 @@ class TestWhiteDecision(unittest.TestCase):
         self.assertIn("整块补图", detail)
         self.assertTrue(np.array_equal(fixed, self.arr))
 
+    def test_retry_with_wider_mask_recovers(self):
+        # 常规掩膜补完还剩一半：把敏感判据找到的笔画补进掩膜再补一次
+        mask = W._white_mark_mask(self.arr, self.box, self.det)
+        wide = W._grow_mask(mask, 3)
+        with self._white_branch(), \
+                mock.patch.object(W, "_white_widen", return_value=wide), \
+                mock.patch.object(W, "_inpaint_white_marks",
+                                  side_effect=[(self.arr, ""),
+                                               (self.clean, "")]), \
+                mock.patch.object(W, "_white_stroke_px",
+                                  side_effect=[1000, 500, 40]):
+            fixed, action, detail = W.reconstruct_light(
+                self.arr, self.box, det=self.det)
+        self.assertEqual(action, "inpaint-white", detail)
+        self.assertIn("重试", detail)
+        self.assertTrue(np.array_equal(fixed, self.clean))
+
+    def test_retry_still_leftover_reports_partial(self):
+        # 放宽后还是盖不全：回退成原样，报补完剩下的真实比例
+        mask = W._white_mark_mask(self.arr, self.box, self.det)
+        with self._white_branch(), \
+                mock.patch.object(W, "_white_widen",
+                                  return_value=W._grow_mask(mask, 3)), \
+                mock.patch.object(W, "_inpaint_white_marks",
+                                  side_effect=[(self.arr, ""),
+                                               (self.arr, "")]), \
+                mock.patch.object(W, "_white_stroke_px",
+                                  side_effect=[1000, 700, 600]):
+            fixed, action, detail = W.reconstruct_light(
+                self.arr, self.box, det=self.det)
+        self.assertEqual(action, "white-partial", detail)
+        self.assertIn("60%", detail)
+        self.assertIn("已回退", detail)
+        self.assertTrue(np.array_equal(fixed, self.arr))
+
+    def test_widen_adds_missed_strokes(self):
+        # 只扩不缩：新掩膜必须包含旧掩膜，补后还认得出的笔画都要进来。
+        # 拿检测层那张粗掩膜（偏色那一张，只盖到白字的不到一半）当起点，
+        # 正好是“盖不全”的状态
+        mask = np.zeros(self.arr.shape[:2], bool)
+        mask |= self.det.mask
+        wide = W._white_widen(self.arr, self.box, mask)
+        self.assertIsNotNone(wide, "没盖住的笔画应该能加进掩膜")
+        self.assertTrue(bool((mask & ~wide).sum() == 0), "旧掩膜不能被缩掉")
+        self.assertGreater(int(wide.sum()), int(mask.sum()))
+
+    def test_widen_none_when_add_is_tiny(self):
+        # 补干净了再加就没东西：返回 None，免得白跑一遍补图
+        mask = W._white_mark_mask(self.arr, self.box, self.det)
+        flat = np.full_like(self.clean, np.array([96, 118, 74], np.uint8))
+        self.assertIsNone(W._white_widen(flat, self.box, mask))
+
+    def test_grid_detection_uses_white_path(self):
+        # 一键抠的网格检测也要走白字路径：不拖框时只有它
+        det = W.detect_light_in_box(self.arr, self.box, source="grid")
+        with self._white_branch(), \
+                mock.patch.object(W, "_inpaint_white_marks",
+                                  return_value=(self.clean, "")):
+            fixed, action, detail = W.reconstruct_light(
+                self.arr, self.box, det=det, allow_inpaint=False)
+        self.assertEqual(action, "inpaint-white", detail)
+        self.assertTrue(np.array_equal(fixed, self.clean))
+
     def test_half_filled_result_rolled_back(self):
         # 补完还剩一半笔画（真照片右侧那处的样子）：回退成原样，如实报
         # partial，不留半截字 + 条纹
@@ -233,20 +274,6 @@ class TestWhiteDecision(unittest.TestCase):
         self.assertEqual(action, "white-partial", detail)
         self.assertIn("已回退", detail)
         self.assertIn("整块补图", detail)
-        self.assertTrue(np.array_equal(fixed, self.arr))
-
-    def test_low_coverage_refused_before_filling(self):
-        # 掩膜盖不全：连补都不用试，直接不动
-        det = self.det
-        mask, _cover = W._white_mark_mask(self.arr, self.box, det)
-        self.assertIsNotNone(mask)
-        with self._white_branch(), \
-                mock.patch.object(W, "_white_mark_mask",
-                                  return_value=(mask, 0.5)):
-            fixed, action, detail = W.reconstruct_light(
-                self.arr, self.box, det=det)
-        self.assertEqual(action, "white-partial", detail)
-        self.assertIn("硬补会留条纹", detail)
         self.assertTrue(np.array_equal(fixed, self.arr))
 
 

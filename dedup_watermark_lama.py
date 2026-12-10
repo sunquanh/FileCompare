@@ -68,7 +68,9 @@ def status_text() -> str:
         return "未安装 onnxruntime，高质量模式不可用"
     path = model_path()
     if path is None:
-        return f"缺少模型文件 {MODEL_NAME}"
+        # 只说“缺少模型”用户不知道往哪放：直接把文件名和目录写出来
+        return (f"缺少模型文件 {MODEL_NAME}：把它放进程序目录的 models "
+                "文件夹（便携版自带），或设环境变量 LAMA_MODEL")
     return f"就绪：{path.name}（{path.stat().st_size / 1048576:.0f} MB）"
 
 
