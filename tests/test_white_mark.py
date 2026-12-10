@@ -210,7 +210,7 @@ class TestWhiteDecision(unittest.TestCase):
             fixed, action, detail = W.reconstruct_light(
                 self.arr, self.box, det=self.det)
         self.assertEqual(action, "inpaint-white", detail)
-        self.assertIn("重试", detail)
+        self.assertIn("并进掩膜", detail)
         self.assertTrue(np.array_equal(fixed, self.clean))
 
     def test_retry_still_leftover_reports_partial(self):

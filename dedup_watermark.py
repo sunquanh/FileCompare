@@ -50,6 +50,9 @@ PRESETS = {
     "顶部整条": (0.0, 0.0, 1.0, 0.10),
 }
 
+# 只能按框补、用不了像素掩膜的档位（白字按笔画补时要把它们分开）
+GEOMETRIC_METHODS = ("mirror", "smooth", "strip", "strip_v", "patchmatch")
+
 METHOD_LABELS = {
     "auto": "自动（横条走竖列复制、竖条走横行复制、方形走反射）",
     "lama": "LaMa 模型修复（最自然，慢）",
@@ -2461,8 +2464,9 @@ def undo_light_in_box(rgb, box, tint=None, ref=None, strength=1.0, sens=0.0,
 
 _WHITE_REF = np.asarray((255.0, 255.0, 255.0), dtype=np.float32)
 # 补完之后框里还能认出这么多（相对补前）白字笔画，就当成“盖不全”：补出来
-# 的就是半截字加条纹，回退不身子。实测同一张人像：左侧（压在草地/头发上）
-# 补完剩 6%，右侧（压在浅色皮肤上）剩 17%——后者就是用户看到的条纹。
+# 的就是半截字加条纹，回退不动。实测同一张人像：左侧（压在草地/头发上）
+# 补完剩 2%，右侧（压在浅色皮肤上）剩 5%——后者是看得见的淡鬼影，重试也就
+# 到这一档；再往后每一遍都出方块接缝，还不如留着。
 # （补前那道“覆盖率”门限删了：bench 与真实样本上一共只触发过 2 次，覆盖率
 # 都是 0.9998~0.9999，从没拒过任何一次，是死代码。真正拦下右侧那处的是这
 # 道补后残留门。）
@@ -2470,11 +2474,15 @@ _WHITE_LEFTOVER_MAX = 0.10
 # 残留比这个少就不值得再补一遍：人眼看不出，但多补一遍要十几秒。实测左侧
 # 那处 6% 的残留就是“字没了、还留一点淡影”，2% 后基本看不见。
 _WHITE_RETRY_MIN = 0.03
+# 平坦处（局部标准差低于这个值）的笔画掩膜多让出几像素，让 LaMa 没有亮边
+# 可接；半径比基础值大 5（实测 12 比 14 干净：再大就补出方块接缝）。
+_WHITE_FLAT_STD = 16.0
+_WHITE_FLAT_GROW = 10
 # 没有模型时要把话说到能照着做：模型文件名和该放的目录。
 _WHITE_MODEL_HINT = "没装 LaMa 模型（把 lama_fp32.onnx 放进 models 文件夹）"
 
 
-def _white_candidates(crop, seed, cycles=3, luma_gain=8.0):
+def _white_candidates(crop, seed, cycles=3):
     """白参考逐像素估 α、迭代铺底，挑“像白字笔画”的像素。
 
     返回 (细笔画掩膜, 细之前占框比例)；一个都没挑出来时返回 (None, 0.0)。
@@ -2486,8 +2494,8 @@ def _white_candidates(crop, seed, cycles=3, luma_gain=8.0):
     * 颜色比底色“淡”：白字盖到哪里，那里就变淡；亮面反光（蓝裙子上的高光）
       本身就带色，靠这一条排掉。
     * α 封顶 0.55：半透明白字落在这一档，不透明的白（衣服、云）不动。
-    luma_gain 是“比当地底色亮多少”这条门限：造掩膜用 8（宁可少选，不碰
-    反光和淡色纹理）。
+    * 比当地底色亮过 8：边界抬低一点（实试过 4）选出来的是反光和淡纹理，
+      不是字，回退成 8。
     """
     got = None
     raw_frac = 0.0
@@ -2503,7 +2511,7 @@ def _white_candidates(crop, seed, cycles=3, luma_gain=8.0):
         luma = np.tensordot(crop, _LUMA_WEIGHTS, axes=([2], [0]))
         luma_bg = np.tensordot(bg, _LUMA_WEIGHTS, axes=([2], [0]))
         raw = ((alpha > 0.04) & (alpha < 0.55) & (chroma < 45.0)
-               & (chroma < chroma_bg - 4.0) & (luma > luma_bg + luma_gain))
+               & (chroma < chroma_bg - 4.0) & (luma > luma_bg + 8.0))
         raw_frac = float(raw.mean())
         got = _thin_strokes(raw)
         if not got.any():
@@ -2520,7 +2528,8 @@ def _white_mark_mask(arr, box, det):
     “测试水印”只有 3.6% 的笔画进掩膜），反解也解不净。这里换个问法——白字
     = “比底色亮、近乎无色、细笔画”，用白参考逐像素估 α，迭代几轮把底色铺
     出来再挑笔画；铺底时把笔画外沿的抗锯齿带也算未知（外扩 3）。最后外扩
-    5 像素交给 LaMa 按像素补：只换掉笔画，四周纹理不动。盖没盖全不在这里判，
+    5 像素（压在平坦皮肤上时 10 像素，见下面那段注释）交给 LaMa 按像素补：
+    只换掉笔画，四周纹理不动。盖没盖全不在这里判，
     交给补后残留那道门（见 reconstruct_light 的白字分支）。
     """
     height, width = arr.shape[:2]
@@ -2545,11 +2554,23 @@ def _white_mark_mask(arr, box, det):
         # 改看绝对像素数，否则一键抠永远进不了白字路径
         if det.source != "grid" or int(got.sum()) < 600:
             return None
-    # 外扩 5 像素再交出去：笔画边缘是半透明的抗锯齿带，比笔画本体淡一截，
-    # 选不进来；只扩 3 时补完还会剩一圈白边，几乎能看出字（实测扩 5 才干净）
-    core = _grow_mask(got, 5)
-    full = np.zeros((height, width), dtype=bool)
-    full[y0:y1, x0:x1] = core
+    # 外扩再交出去：笔画边缘是半透明的抗锯齿带，比笔画本体淡一截，选不进来；
+    # 只扩 3 时补完还会剩一圈白边，几乎能看出字（实测扩 5 才干净）。
+    # 压在半透明浅皮肤上的那几笔（对比度最低）还要多扩：模型会把掩膜外那一
+    # 圈亮边当成“要接上去的笔画”，往里画出短亮的横条，补完就剩一道道亮斑
+    # （实测残留 17%）。平坦处多让出 10 像素，这些亮斑降到 5%（看得见但
+    # 不像字）；有纹理的地方（肩带、头发、草地）不多让——那里扩得越大，模型
+    # 补出来的方块接缝越明显（实测扩 14 反而出亮方块）。
+    # 外扩在整张图上做再裁回框：_shift_or 在框角上会把相邻边的内容卷过来，
+    # 只在框里算时扩出来的形状和整图算的不一样（实测残留 8% 对 5.5%）。
+    luma = np.tensordot(arr.astype(np.float32), _LUMA_WEIGHTS, axes=([2], [0]))
+    got_full = np.zeros((height, width), dtype=bool)
+    got_full[y0:y1, x0:x1] = got
+    flat = np.zeros((height, width), dtype=bool)
+    flat[y0:y1, x0:x1] = (_local_std(luma, 6)[y0:y1, x0:x1]
+                           < _WHITE_FLAT_STD)
+    full = _grow_mask(got_full, 5)
+    full |= _grow_mask(got_full & flat, _WHITE_FLAT_GROW)
     return full
 
 
@@ -2558,11 +2579,13 @@ def _white_widen(filled, box, mask):
 
     残留门的判据和这里量的是同一套（亮 8、α 0.04~0.55、比底色淡、细笔画），
     所以“补完还剩多少”和“再补哪些”是同一批像素，不会各算各的。只扩不
-    缩：旧掩膜原样保留，新增部分外扩 5 像素再交出去（和主掩膜同一口径）。
+    缩：旧掩膜原样保留，新增部分外扩 7 像素再交出去（和主掩膜同一口径）。
+    平坦处（主掩膜已经多让出 10 像素的地方）不加：那里再补一遍，模型会在
+    光滑皮肤上又画出一道道亮条（实测残留 5% → 8%），越补越差。
 
     为什么不在原图上拿敏感判据（亮 4）重取一遍：那一遍选出来的是散点，被
     密度门（0.9）挡下；而补后残留的笔画对比度反而更高（周围已经是补出来的
-    平滑底色），原判据就够。实测人像：左侧 6%→2%，右侧 17%→7%。
+    平滑底色），原判据就够。实测人像：左侧 6%→2%，右侧 17%→5%。
     """
     height, width = filled.shape[:2]
     y0, y1, x0, x1 = box_pixels(box, width, height)
@@ -2571,26 +2594,35 @@ def _white_widen(filled, box, mask):
                                cycles=1)
     if got is None:
         return None
+    # 平坦处不重试：那里的笔画在主掩膜里已经多让出 10 像素，再补一遍反而
+    # 让模型在光滑皮肤上又画出一道道亮条（实测 5% → 8%）。重试只救有纹理
+    # 的地方（头发、草地、肩带），那里主掩膜只能扩 5，确实会漏。
+    luma = np.tensordot(filled.astype(np.float32), _LUMA_WEIGHTS,
+                        axes=([2], [0]))
+    flat = np.zeros((height, width), dtype=bool)
+    flat[y0:y1, x0:x1] = (_local_std(luma, 6)[y0:y1, x0:x1]
+                           < _WHITE_FLAT_STD)
+    got = got & ~flat[y0:y1, x0:x1]
+    if not got.any():
+        return None
     add = np.zeros((height, width), dtype=bool)
-    add[y0:y1, x0:x1] = _grow_mask(got, 5)
+    add[y0:y1, x0:x1] = _grow_mask(got, 7)
     fresh = add & ~mask
     if int(fresh.sum()) < max(30, int(mask.sum()) * 0.005):
         return None
     return mask | add
 
 
-def _white_stroke_px(arr, box, seed=None):
+def _white_stroke_px(arr, box):
     """框里“像白字笔画”的像素数；补前补后各量一次就是残留比。
 
     用和造掩膜同一套判据（亮 8、α 0.04~0.55、比底色淡、细笔画），只跑一轮：
-    这里要的是量，不是收敛后的掩膜。seed 不给就从头找（补后没有“已知笔画”
-    可排，把整个框都当底色估）。
+    这里要的是量，不是收敛后的掩膜。没有“已知笔画”可排，整个框都当底色估。
     """
     y0, y1, x0, x1 = box_pixels(box, arr.shape[1], arr.shape[0])
     crop = arr[y0:y1, x0:x1].astype(np.float32)
-    if seed is None:
-        seed = np.zeros(crop.shape[:2], dtype=bool)
-    got, _ = _white_candidates(crop, seed, cycles=1)
+    got, _ = _white_candidates(crop, np.zeros(crop.shape[:2], dtype=bool),
+                               cycles=1)
     return 0 if got is None else int(got.sum())
 
 
@@ -2602,7 +2634,7 @@ def _inpaint_white_marks(arr, mask, method="auto"):
     用不了笔画掩膜；原因要如实写进状态（“需要整块补图”），不能悄悄退回
     小补——那等于什么都没做还报成功。
     """
-    if method in ("smooth", "patchmatch", "strip", "strip_v", "mirror"):
+    if method in GEOMETRIC_METHODS:
         return None, "method"
     try:
         import dedup_watermark_lama as lama
@@ -2613,21 +2645,21 @@ def _inpaint_white_marks(arr, mask, method="auto"):
         return None, "error"
 
 
-def _white_fill(arr, box, det, method="auto"):
-    """白字按笔画补：常规掩膜 → 补 → 量残留；超门限就拿敏感判据再补一次。
+def _white_fill(arr, box, det, method):
+    """白字按笔画补：掩膜 → 补 → 量残留；还认得出笔画就并进掩膜再补一遍。
 
     返回 (结果图 | None, action, detail)。框里不是白字时三个都是 None，调用方
     接着走原来的分支；返回 None + white-partial / white-needs-inpaint 表示没动，
     调用方要把原图交回去，不能记成已清。
 
-    为什么要重试：压在浅皮肤上的白字对比度低，常规判据（亮 8）只圈到一部分，
-    直接补就是半截字加条纹，只能整块回退。放宽到亮 4 再取一遍，多数淡笔画就
-    进来了；仍旧不行才回退说清楚。
+    重试只因为主掩膜偶尔漏笔画（压在浅皮肤上的那几笔对比度太低）。第二遍
+    从原图重新补（不是在补后图上叠），只有比第一遍更干净时才用它：实测再补
+    一遍有少数情形反而在光滑皮肤上多出亮条，那就保留第一遍的结果。
     """
     white = _white_mark_mask(arr, box, det)
     if white is None:
         return None, None, None
-    before_px = _white_stroke_px(arr, box)
+    before = _white_stroke_px(arr, box)
     filled, why = _inpaint_white_marks(arr, white, method)
     if filled is None:
         need = {"method": "当前选了几何补图档位",
@@ -2635,27 +2667,21 @@ def _white_fill(arr, box, det, method="auto"):
         return (None, "white-needs-inpaint",
                 f"白字水印要按笔画补图，{need}，未改动；"
                 "请用「更多选项 → 整块补图」")
-    after_px = _white_stroke_px(filled, box)
-    used, note = white, ""
-    if before_px and after_px > before_px * _WHITE_RETRY_MIN:
+    after, used = _white_stroke_px(filled, box), white
+    if before and after > before * _WHITE_RETRY_MIN:
         wide = _white_widen(filled, box, white)
-        if wide is not None and int(wide.sum()) > int(white.sum()):
-            again, _why = _inpaint_white_marks(arr, wide, method)
-            if again is not None:
-                after2 = _white_stroke_px(again, box)
-                if not before_px or after2 <= before_px * _WHITE_LEFTOVER_MAX:
-                    return (again, "inpaint-white",
-                            f"白字水印已按笔画补掉（{int(wide.sum()):,} 像素，"
-                            "掩膜放宽判据重试）")
-                if after2 < after_px:
-                    filled, after_px, used = again, after2, wide
-                    note = "，放宽判据重试后"
-    if before_px and after_px > before_px * _WHITE_LEFTOVER_MAX:
+        again = (_inpaint_white_marks(arr, wide, method)[0]
+                 if wide is not None else None)
+        after2 = _white_stroke_px(again, box) if again is not None else None
+        if after2 is not None and after2 < after:
+            filled, after, used = again, after2, wide
+    if before and after > before * _WHITE_LEFTOVER_MAX:
         return (None, "white-partial",
-                f"补完还剩 {after_px / before_px:.0%} 的白字笔画"
+                f"补完还剩 {after / before:.0%} 的白字笔画"
                 "（掩膜盖不全），已回退未改动；"
                 "请用「更多选项 → 整块补图」")
-    pct = after_px / before_px if before_px else 0.0
+    pct = after / before if before else 0.0
+    note = "，把漏掉的笔画并进掩膜又补了一遍" if used is not white else ""
     tail = f"，框里还剩 {pct:.0%} 淡影" if pct > _WHITE_RETRY_MIN else ""
     return (filled, "inpaint-white",
             f"白字水印已按笔画补掉（{int(used.sum()):,} 像素{note}{tail}）")
