@@ -276,6 +276,58 @@ class TestWhiteDecision(unittest.TestCase):
         self.assertIn("整块补图", detail)
         self.assertTrue(np.array_equal(fixed, self.arr))
 
+    def test_unblend_clean_but_strokes_left_reports_partial(self):
+        # 深色底上的真照片：反解说“干净”，白字笔画其实还剩四成。不能再报
+        # clean；反解改过的像素要留下，结论只能是 partial。
+        empty = np.zeros(self.arr.shape[:2], bool)
+        y0, y1, x0, x1 = W.box_pixels(self.box, WIDTH, HEIGHT)
+        unblended = np.array(self.arr)
+        unblended[y0:y1, x0:x1] = self.clean[y0:y1, x0:x1]
+        with mock.patch.object(
+                W, "undo_light_in_box",
+                return_value=(unblended, self.det.mask, empty)), \
+                mock.patch.object(W, "_white_fill",
+                                  return_value=(None, None, None)) as fill, \
+                mock.patch.object(W, "_white_stroke_px",
+                                  side_effect=[1000, 400]):
+            fixed, action, detail = W.reconstruct_light(
+                self.arr, self.box, det=self.det)
+        self.assertEqual(action, "white-partial", detail)
+        self.assertIn("40%", detail)
+        self.assertIn("白字笔画", detail)
+        self.assertNotIn("已回退", detail, "反解改过的像素应该留下")
+        self.assertTrue(np.array_equal(fixed, unblended))
+        fill.assert_called_once()
+
+    def test_white_fill_not_called_twice(self):
+        # 白字分支先试过一次（框里不是白字，返回全 None）；后面的白字
+        # 笔画判据不能再补一遍 LaMa
+        with self._white_branch(), \
+                mock.patch.object(W, "_white_fill",
+                                  return_value=(None, None, None)) as fill, \
+                mock.patch.object(W, "_white_stroke_px",
+                                  side_effect=[1000, 400]):
+            fixed, action, detail = W.reconstruct_light(
+                self.arr, self.box, det=self.det, allow_inpaint=False)
+        self.assertEqual(action, "white-partial", detail)
+        self.assertIn("40%", detail)
+        fill.assert_called_once()
+
+    def test_grid_keeps_unblend_result(self):
+        # 一键抠的格子不走这条：把半截反解的格子交给 LaMa 补笔画实测更差
+        # （人像那张自动路 err 0.19 → 0.39），格子只保反解结果。
+        empty = np.zeros(self.arr.shape[:2], bool)
+        det = W.detect_light_in_box(self.arr, self.box, source="grid")
+        with mock.patch.object(
+                W, "undo_light_in_box",
+                return_value=(self.clean, det.mask, empty)), \
+                mock.patch.object(W, "_white_fill") as fill:
+            fixed, action, detail = W.reconstruct_light(
+                self.arr, self.box, det=det)
+        self.assertEqual(action, "unblend", detail)
+        self.assertTrue(np.array_equal(fixed, self.clean))
+        fill.assert_not_called()
+
 
 class TestWhiteStatusHonesty(unittest.TestCase):
     """批量入口：没补掉的白字不许报 clean。"""

@@ -156,6 +156,77 @@ def _photo_shadow(width=800, height=600, seed=9, dark_luma=42, grain=9.0):
     return np.asarray(img.filter(ImageFilter.GaussianBlur(0.5)))
 
 
+def _photo_dark(width=800, height=600, seed=13):
+    """夜色底：很暗的墙 + 一条更暗的阴影带 + 一点砖缝。
+
+    白字压在这种底上时，字心亮度只有 90 上下，比按固定亮度（130/140）设的
+    门还低；这些用例就是用来钉住“亮度门不能按绝对亮度设”的。
+    """
+    rng = np.random.default_rng(seed)
+    yy = np.linspace(0, 1, height)[:, None]
+    xx = np.linspace(0, 1, width)[None, :]
+    arr = np.zeros((height, width, 3), np.float32)
+    arr[..., 0] = 34 + 18 * yy
+    arr[..., 1] = 38 + 15 * xx
+    arr[..., 2] = 46 + 12 * yy
+    arr += rng.normal(0, 4.5, arr.shape)
+    img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
+    d = ImageDraw.Draw(img)
+    d.rectangle([0, 150, width, 210], fill=(21, 23, 29))
+    for y in range(20, height, 46):
+        d.line([(0, y), (width, y)], fill=(44, 48, 58), width=1)
+    return np.asarray(img.filter(ImageFilter.GaussianBlur(0.4)))
+
+
+def _photo_sky(width=800, height=600, seed=14):
+    """淡蓝天：很亮、低色度、几乎没有纹理（只留一层很淡的云）。
+
+    白字与天空的对比度最低（字心只亮 15 级左右），而且天空是平坦的：这条
+    用例盯着“平坦处掩膜多让 11 像素”会不会在亮底上补出方块，也盯着门限
+    会不会因为整体偏亮而把字漏掉。
+    """
+    rng = np.random.default_rng(seed)
+    yy = np.linspace(0, 1, height)[:, None]
+    xx = np.linspace(0, 1, width)[None, :]
+    t = (xx + yy) / 2.0
+    arr = np.stack([196 + 16 * t, 210 + 14 * t, 228 + 12 * t], -1)
+    arr += (5.0 * np.sin(2 * math.pi * (xx * 0.8 + yy * 0.5))
+            * np.sin(2 * math.pi * yy * 1.3))[..., None]
+    arr += rng.normal(0, 2.6, arr.shape)
+    return np.clip(arr, 0, 255).astype(np.uint8)
+
+
+def _photo_fabric(width=800, height=600, seed=15):
+    """浅蓝牛仔布：细密随机布纹 + 一块深浅不匀 + 两道缝线。
+
+    布纹用随机细纹，不用正弦条纹：第一版是正弦织纹（周期 19/32px），整张
+    图被当成拍屏摩尔纹，走了陷波那条路，干净底上就改掉 42% 的像素。随机
+    细纹的干净底实测一个像素不动。
+
+    衣服是有纹理的底，白字压上去与周围只差十几级；`photo_white_dark`/
+    `photo_white_sky` 看亮底暗底，这条看彩色、有纹理的衣服。
+    """
+    rng = np.random.default_rng(seed)
+    y, x = np.mgrid[0:height, 0:width].astype(np.float32)
+    fine = Image.fromarray(((rng.normal(0, 7.0, (height, width)) + 21) / 42 * 255)
+                           .clip(0, 255).astype(np.uint8))
+    fine = ((np.asarray(fine.filter(ImageFilter.GaussianBlur(0.6))).astype(np.float32)
+             - 128) / 255.0 * 12.6)
+    blot = Image.fromarray((rng.normal(0, 60, (height // 8, width // 8)) + 128)
+                           .clip(0, 255).astype(np.uint8)).resize((width, height))
+    blot = ((np.asarray(blot.filter(ImageFilter.GaussianBlur(3))).astype(np.float32)
+             - 128) / 128.0 * 9.0)
+    t = x / width * 0.5 + y / height * 0.5
+    arr = np.stack([74 + 12 * t + fine + blot,
+                    98 + 11 * t + fine + blot,
+                    132 + 8 * t + fine + blot], -1)
+    img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
+    d = ImageDraw.Draw(img)
+    d.line([(0, 380), (width, 380)], fill=(50, 68, 96), width=3)
+    d.line([(640, 0), (640, height)], fill=(54, 72, 100), width=3)
+    return np.asarray(img.filter(ImageFilter.GaussianBlur(0.4)))
+
+
 def _stamp_white(img_arr, text, alpha, positions, size=48, color=(255, 255, 255),
                  edge=(200, 170, 90)):
     """压半透明白字（真值 = 叠加层的 α），返回 (带字图, 字掩膜)。
@@ -383,7 +454,35 @@ def make_fixtures(out_dir):
          note="半透明白字 α=0.30 横跨深色区（反解残留 40%），框=真值外接框"
               "外扩 20px（需要 LaMa 模型）")
 
-    # 10~12. 干净样本（假阳性探测：改动必须是 0）
+    # 9c. 白字压深色底：字心亮度只有 90 上下，比按绝对亮度设的门（130/140）
+    #     还低。这条用来钉“亮度门按当地底色比、不按固定值”这条判据。
+    clean = _photo_dark()
+    arr, mask = _stamp_white(clean, "WATERMARK", 0.30, [(160, 300)], size=48)
+    save("photo_white_dark", arr, mask, clean, "photo",
+         box=_mask_box(mask, 800, 600, 20),
+         note="深色底（字心亮度约 90）半透明白字 α=0.30；实测框行只解掉"
+              "一部分（还剩约 40% 笔画），如实报 partial")
+
+    # 9d. 白字压淡蓝天：亮底、低色度、平坦。对比度只有 15 级左右，最容易
+    #     被门限漏掉；平坦区又正好走“掩膜多让出 11 像素”那条路，可以看
+    #     亮底上多让会不会补出方块。
+    clean = _photo_sky()
+    arr, mask = _stamp_white(clean, "WATERMARK", 0.35, [(150, 260)], size=48)
+    save("photo_white_sky", arr, mask, clean, "photo",
+         box=_mask_box(mask, 800, 600, 20),
+         note="淡蓝天上半透明白字 α=0.35（平坦、亮底）；实测反解就干净"
+              "（err ≈0.22）")
+
+    # 9e. 白字压牛仔布：彩色、有布纹的衣服。前两个用例一暗一亮，这条把白字
+    #     放到中间色调上，看门限会不会因为“字与底色只差十几级”而漏掉。
+    clean = _photo_fabric()
+    arr, mask = _stamp_white(clean, "WATERMARK", 0.35, [(140, 300)], size=48)
+    save("photo_white_fabric", arr, mask, clean, "photo",
+         box=_mask_box(mask, 800, 600, 20),
+         note="牛仔布上半透明白字 α=0.35（彩色布纹底）；实测框行走白字"
+              "笔画补，err 0.27 → 0.07")
+
+    # 13~15. 干净样本（假阳性探测：改动必须是 0）
     clean = _doc(seed=17)
     save("clean_doc", clean, np.zeros(clean.shape[:2], bool), clean, "doc")
     clean = _photo(seed=8, palette="wall")
@@ -643,9 +742,25 @@ def warn_truth_drift(cases_dir):
     print("  确认是有意改动后运行 python tools/wm_truth.py --update 重写清单")
 
 
+def _warm_model():
+    """先加载一次 LaMa，别把 40 秒的会话初始化算到第一个白字用例头上。
+
+    实测一次会话初始化 40 秒、一次推理 6 秒；不预热时这笔钱全记在排序上
+    第一个用到模型的那一例（实测 photo_white_sky 64.6 秒），看报表的人会
+    以为是这张图慢。没有模型时什么也不做。
+    """
+    try:
+        import dedup_watermark_lama as lama
+        if lama.available():
+            lama.warmup()
+    except Exception:
+        pass
+
+
 def run(cases_dir, sens=0.0):
     cases_dir = Path(cases_dir)
     rows = []
+    _warm_model()
     for case in sorted(p for p in cases_dir.iterdir() if p.is_dir()):
         if not (case / "input.png").is_file():
             continue

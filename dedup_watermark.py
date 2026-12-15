@@ -2471,13 +2471,16 @@ _WHITE_REF = np.asarray((255.0, 255.0, 255.0), dtype=np.float32)
 # 都是 0.9998~0.9999，从没拒过任何一次，是死代码。真正拦下右侧那处的是这
 # 道补后残留门。）
 _WHITE_LEFTOVER_MAX = 0.10
+# 补前白字笔画少于这个像素数就不看白字（噪点、高光，不是字）。
+_WHITE_STROKE_MIN = 200
 # 残留比这个少就不值得再补一遍：人眼看不出，但多补一遍要十几秒。实测左侧
 # 那处 6% 的残留就是“字没了、还留一点淡影”，2% 后基本看不见。
 _WHITE_RETRY_MIN = 0.03
 # 平坦处（局部标准差低于这个值）的笔画掩膜多让出几像素，让 LaMa 没有亮边
-# 可接；半径比基础值大 5（实测 12 比 14 干净：再大就补出方块接缝）。
+# 可接。半径 10 → 右框还剩 5%、11 → 4%；再往上（12/14）开始补出方块接缝，
+# 所以停在 11。
 _WHITE_FLAT_STD = 16.0
-_WHITE_FLAT_GROW = 10
+_WHITE_FLAT_GROW = 11
 # 没有模型时要把话说到能照着做：模型文件名和该放的目录。
 _WHITE_MODEL_HINT = "没装 LaMa 模型（把 lama_fp32.onnx 放进 models 文件夹）"
 
@@ -2528,7 +2531,7 @@ def _white_mark_mask(arr, box, det):
     “测试水印”只有 3.6% 的笔画进掩膜），反解也解不净。这里换个问法——白字
     = “比底色亮、近乎无色、细笔画”，用白参考逐像素估 α，迭代几轮把底色铺
     出来再挑笔画；铺底时把笔画外沿的抗锯齿带也算未知（外扩 3）。最后外扩
-    5 像素（压在平坦皮肤上时 10 像素，见下面那段注释）交给 LaMa 按像素补：
+    5 像素（压在平坦皮肤上时 11 像素，见下面那段注释）交给 LaMa 按像素补：
     只换掉笔画，四周纹理不动。盖没盖全不在这里判，
     交给补后残留那道门（见 reconstruct_light 的白字分支）。
     """
@@ -2558,7 +2561,7 @@ def _white_mark_mask(arr, box, det):
     # 只扩 3 时补完还会剩一圈白边，几乎能看出字（实测扩 5 才干净）。
     # 压在半透明浅皮肤上的那几笔（对比度最低）还要多扩：模型会把掩膜外那一
     # 圈亮边当成“要接上去的笔画”，往里画出短亮的横条，补完就剩一道道亮斑
-    # （实测残留 17%）。平坦处多让出 10 像素，这些亮斑降到 5%（看得见但
+    # （实测残留 17%）。平坦处多让出 11 像素，这些亮斑降到 4%（看得见但
     # 不像字）；有纹理的地方（肩带、头发、草地）不多让——那里扩得越大，模型
     # 补出来的方块接缝越明显（实测扩 14 反而出亮方块）。
     # 外扩在整张图上做再裁回框：_shift_or 在框角上会把相邻边的内容卷过来，
@@ -2580,7 +2583,7 @@ def _white_widen(filled, box, mask):
     残留门的判据和这里量的是同一套（亮 8、α 0.04~0.55、比底色淡、细笔画），
     所以“补完还剩多少”和“再补哪些”是同一批像素，不会各算各的。只扩不
     缩：旧掩膜原样保留，新增部分外扩 7 像素再交出去（和主掩膜同一口径）。
-    平坦处（主掩膜已经多让出 10 像素的地方）不加：那里再补一遍，模型会在
+    平坦处（主掩膜已经多让出 11 像素的地方）不加：那里再补一遍，模型会在
     光滑皮肤上又画出一道道亮条（实测残留 5% → 8%），越补越差。
 
     为什么不在原图上拿敏感判据（亮 4）重取一遍：那一遍选出来的是散点，被
@@ -2594,7 +2597,7 @@ def _white_widen(filled, box, mask):
                                cycles=1)
     if got is None:
         return None
-    # 平坦处不重试：那里的笔画在主掩膜里已经多让出 10 像素，再补一遍反而
+    # 平坦处不重试：那里的笔画在主掩膜里已经多让出 11 像素，再补一遍反而
     # 让模型在光滑皮肤上又画出一道道亮条（实测 5% → 8%）。重试只救有纹理
     # 的地方（头发、草地、肩带），那里主掩膜只能扩 5，确实会漏。
     luma = np.tensordot(filled.astype(np.float32), _LUMA_WEIGHTS,
@@ -2702,11 +2705,14 @@ def reconstruct_light(arr, box, det=None, method="auto", allow_inpaint=True,
     - 残留 >30% 且是白字 → 按笔画补 ("inpaint-white")；盖不全/没模型时
       "white-partial" / "white-needs-inpaint"，原样返回；
     - 残留 >30% → 整块补 ("inpaint-residual", ...)，纹理被重建；
+    - 反解说干净、但白字笔画判据还认得出 >10% → 按笔画补；补不了就把
+      反解结果留下、报 "white-partial"（改了一半，不算清）；
     - 框占图超 70%（undo 内部拒掉）→ ("rejected", "框过大，不处理")。
     返回 (fixed, action, detail)：action 是 unblend / fill /
     inpaint-opaque / inpaint-residual / inpaint-white / white-partial /
     white-needs-inpaint / none / rejected，detail 是一句人话。白字那一组
-    里只有 inpaint-white 算已处理，后两个是“没动”，调用方不能记成已清。
+    里只有 inpaint-white 算已处理；white-partial 是“改了一半”（可能只有
+    反解那一步）、white-needs-inpaint 是“没动”，两个都不能记成已清。
     det 是在原图上探出的检测（remove_light_file 的框路径先在原图探、
     再在当前图上反解）；det 为 None 时在 arr 上现检。
     """
@@ -2753,20 +2759,52 @@ def reconstruct_light(arr, box, det=None, method="auto", allow_inpaint=True,
     # 按像素补”，只换掉笔画本身；没模型或选了几何档位时退回原来的小补。
     # 一键抠的网格检测（source="grid"）也走这条：照片上不拖框就只能靠它，
     # 整图护栏（并集占比）在更前面，纹理多的照片进不来这里。
+    white_result = None
     if det.source in ("box", "grid") and residual.any() and frac > 0.3:
-        filled, action, detail = _white_fill(arr, box, det, method)
+        white_result = _white_fill(arr, box, det, method)
+        filled, action, detail = white_result
         if action is not None:
             return (unchanged if filled is None else filled), action, detail
     if not residual.any():
-        return fixed, "unblend", "反解干净"
-    if frac <= 0.30:
-        return (_nearest4_fill(fixed, _grow_mask(residual, 1)), "fill",
-                f"反解后残留 {frac:.0%}，已小补")
-    if allow_inpaint:
-        return (inpaint(fixed, grown, method), "inpaint-residual",
-                f"反解残留 {frac:.0%}，已整块补图")
-    return (_nearest4_fill(fixed, _grow_mask(residual, 1)), "fill",
-            f"反解残留 {frac:.0%}，已小补（整块补已关）")
+        result, action, detail = fixed, "unblend", "反解干净"
+    elif frac <= 0.30:
+        result = _nearest4_fill(fixed, _grow_mask(residual, 1))
+        action, detail = "fill", f"反解后残留 {frac:.0%}，已小补"
+    elif allow_inpaint:
+        result = inpaint(fixed, grown, method)
+        action, detail = "inpaint-residual", f"反解残留 {frac:.0%}，已整块补图"
+    else:
+        result = _nearest4_fill(fixed, _grow_mask(residual, 1))
+        action, detail = "fill", f"反解残留 {frac:.0%}，已小补（整块补已关）"
+    # 反解说“干净”不一定真干净：白字被反解成灰以后偏色没了，反解残留门
+    # 认不出来，笔画却还在（实测深色底那张：报「反解干净」，白字笔画还剩
+    # 40%，画面上的字没掉）。这里换白字自己的判据再在最终结果上量一次；
+    # 还认得出就按笔画补，补不了就留着已经做的那一半、如实报 partial。
+    # 只给用户框：一键抠的格子是机器切的，反解半截的格子再交给 LaMa
+    # 补笔画，实测反而弄脏（人像那张自动路 err 0.19 → 0.39）。格子上的
+    # 结论交给最后的复检（_verify_light_watermark），不在格子里改路线。
+    # 补前笔画少于 _WHITE_STROKE_MIN 不当回事：那点像素是噪点或高光，
+    # 拿它当“字还剩”会让正常照片一个个报未处理。
+    if det.source == "box":
+        before_px = _white_stroke_px(arr, box)
+        if before_px >= _WHITE_STROKE_MIN:
+            after_px = _white_stroke_px(result, box)
+            # 只认“变少了却没少到一成”：补完反而多出笔画，说明这批像素只是
+            # 反解/小补改变了亮度重心（实测代码页的框：报出 119% 的残留），
+            # 不是真的剩字。
+            if before_px * _WHITE_LEFTOVER_MAX < after_px <= before_px:
+                # 前面试过就不再补一遍（LaMa 一次要几秒）
+                if white_result is None:
+                    white_result = _white_fill(arr, box, det, method)
+                filled, waction, wdetail = white_result
+                if waction == "inpaint-white":
+                    return filled, waction, wdetail
+                note = (f"；{wdetail}"
+                        if waction == "white-needs-inpaint" else "")
+                return (result, "white-partial",
+                        f"框里还认得出 {after_px / before_px:.0%} 的白字笔画，"
+                        f"只解掉一部分（掩膜盖不全），已保留反解结果{note}")
+    return result, action, detail
 
 
 def _box_iou(a, b):
@@ -3372,10 +3410,13 @@ def _clean_light_core(rgb: np.ndarray, sens: float = 0.0):
             if action in ("unblend", "fill", "inpaint-white"):
                 out = fixed
                 changed += 1
-            elif action in ("white-partial", "white-needs-inpaint"):
+            elif action == "white-partial":
+                # 白字只解掉一部分：反解改过的像素要留下，结论只能是 partial
+                out = fixed
+                notes.append(detail)
+            elif action == "white-needs-inpaint":
                 notes.append(detail)
         if not changed:
-            # 白字没补掉（盖不全 / 没模型）：不能报“已处理过”，那是谎
             if notes:
                 return out, LightStatus("partial", "；".join(notes))
             return out, LightStatus("unchanged", "水印区已处理过")
@@ -3385,6 +3426,9 @@ def _clean_light_core(rgb: np.ndarray, sens: float = 0.0):
         verify = _verify_light_watermark(out)
         if verify is not None:
             return out, verify
+        if notes:
+            # 白字没补干净（盖不全 / 没模型 / 只解了一半）：不能报 clean
+            return out, LightStatus("partial", "；".join(notes))
         return out, LightStatus("clean", f"{changed} 个水印区已反解")
     # 重编码（JPEG 二次压缩）只做诊断，不换输入图：试过“检测前先去 8×8
     # 块台阶”，实测掩膜覆盖真值从 0.84 掉到 0.80（去块顺手抹平了笔画的
@@ -3773,7 +3817,8 @@ def remove_light_file(src, dst=None, quality: int = 95, boxes=None,
             partial = detail
             box_notes.append(f"框：{detail}")
         elif action in ("white-partial", "white-needs-inpaint"):
-            # 白字没动（盖不全 / 没模型）：不算已清，汇总成 partial
+            # 白字没补干净（盖不全 / 没模型 / 只解了一半）：不算已清，
+            # 汇总成 partial
             partial = detail
             box_notes.append(f"框：{detail}")
         elif action in ("inpaint-opaque", "inpaint-white"):
@@ -3964,8 +4009,9 @@ def batch_remove_light_boxes(paths, boxes, out_dir=None, quality: int = 95,
                         cleaned = True
                         notes.append(f"框：{detail}")
                     elif action in ("white-partial", "white-needs-inpaint"):
-                        # 白字没补掉：一个像素都没改，要报 partial 并说清
-                        # 为什么没动，不能算成已清（以前这里会落成 clean）
+                        # 白字没补干净（盖不全 / 没模型 / 只解了一半）：
+                        # 要报 partial 并说清原因，不能算成已清（以前这里
+                        # 会落成 clean）
                         partial = detail
                         notes.append(f"框：{detail}")
                     # action "none"：框里没水印，不记
@@ -3982,8 +4028,11 @@ def batch_remove_light_boxes(paths, boxes, out_dir=None, quality: int = 95,
                     _save_result(Image.fromarray(fixed, "RGB"), target,
                                  quality, meta, alpha=alpha,
                                  strip_gps=strip_gps)
-                    if rejected is not None and not cleaned:
+                    if rejected is not None and not cleaned and partial is None:
                         status = LightStatus("rejected", rejected)
+                    elif partial is not None:
+                        # 有框只解掉一部分：结论只能是 partial
+                        status = LightStatus("partial", partial)
                     else:
                         status = LightStatus(
                             "clean", "；".join(notes) or "框内水印已反解")
