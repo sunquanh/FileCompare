@@ -206,7 +206,7 @@ class TestWhiteDecision(unittest.TestCase):
                                   side_effect=[(self.arr, ""),
                                                (self.clean, "")]), \
                 mock.patch.object(W, "_white_stroke_px",
-                                  side_effect=[1000, 500, 40]):
+                                  side_effect=[1000, 500, 40, 40]):
             fixed, action, detail = W.reconstruct_light(
                 self.arr, self.box, det=self.det)
         self.assertEqual(action, "inpaint-white", detail)
@@ -295,6 +295,7 @@ class TestWhiteDecision(unittest.TestCase):
         self.assertEqual(action, "white-partial", detail)
         self.assertIn("40%", detail)
         self.assertIn("白字笔画", detail)
+        self.assertIn("整块补图", detail)
         self.assertNotIn("已回退", detail, "反解改过的像素应该留下")
         self.assertTrue(np.array_equal(fixed, unblended))
         fill.assert_called_once()
@@ -314,8 +315,7 @@ class TestWhiteDecision(unittest.TestCase):
         fill.assert_called_once()
 
     def test_grid_keeps_unblend_result(self):
-        # 一键抠的格子不走这条：把半截反解的格子交给 LaMa 补笔画实测更差
-        # （人像那张自动路 err 0.19 → 0.39），格子只保反解结果。
+        # 格子反解干净、笔画也没剩：不调白字补
         empty = np.zeros(self.arr.shape[:2], bool)
         det = W.detect_light_in_box(self.arr, self.box, source="grid")
         with mock.patch.object(
@@ -327,6 +327,38 @@ class TestWhiteDecision(unittest.TestCase):
         self.assertEqual(action, "unblend", detail)
         self.assertTrue(np.array_equal(fixed, self.clean))
         fill.assert_not_called()
+
+    def test_grid_white_leftover_fills(self):
+        # 一键抠格子反解后还剩 5% 白字笔画（判据认出白字）：也试白字补，
+        # 压掉大格子只能小幅小补的差距（实测牛仔布 auto err 0.25→0.16）
+        y0, y1, x0, x1 = W.box_pixels(self.box, WIDTH, HEIGHT)
+        residual = np.zeros(self.arr.shape[:2], bool)
+        residual[y0:y0 + 5, x0:x0 + 5] = True
+        det = W.detect_light_in_box(self.arr, self.box, source="grid")
+        with mock.patch.object(
+                W, "undo_light_in_box",
+                return_value=(self.arr, self.det.mask, residual)), \
+                mock.patch.object(W, "_white_fill",
+                                  return_value=(self.clean, "inpaint-white",
+                                                "白字水印已按笔画补掉")) as fill, \
+                mock.patch.object(W, "_white_stroke_px",
+                                  side_effect=[1000, 50]):
+            fixed, action, detail = W.reconstruct_light(
+                self.arr, self.box, det=det, allow_inpaint=False)
+        self.assertEqual(action, "inpaint-white", detail)
+        self.assertEqual(fixed.shape, self.arr.shape)
+        self.assertFalse(np.array_equal(fixed, self.arr))
+        fill.assert_called_once()
+
+    def test_white_touchup_only_inside_box(self):
+        # 补完还剩淡影：只把笔画像素按周围底色抹平，框外一个像素不动
+        out, n = W._white_touchup(self.arr, self.box)
+        self.assertGreater(n, 0)
+        self.assertFalse(np.array_equal(out, self.arr))
+        y0, y1, x0, x1 = W.box_pixels(self.box, WIDTH, HEIGHT)
+        outside = np.ones(self.arr.shape[:2], bool)
+        outside[y0:y1, x0:x1] = False
+        self.assertTrue(np.array_equal(out[outside], self.arr[outside]))
 
 
 class TestWhiteStatusHonesty(unittest.TestCase):

@@ -21,6 +21,11 @@
    "input_sha256": "11da3afea37345af9c4396e0befa4efaf49bcafeeff070450dcc394f34566a93",
    "mask_sha256": "2a883ad58a24dd47bbb6f6e8131689d643005113472fcff4ca59f5406421590a"
   },
+  "real_photo_white": {
+   "mask_pixels": 0,
+   "input_sha256": "c79f2cff023cf110ce54d9cb27e8c6da9c570331426b435c31f2b14b41714279",
+   "mask_sha256": "3e2f2b7aa19baa70de2c008cf6cbc022ab6d3ef07ef41a1e750b399d5f5bda25"
+  },
   "real_screen_ide": {
    "mask_pixels": 46330,
    "input_sha256": "fe0677774b261e65085fe67236345895bf060437449671d84fdfdd50fdb7d630",

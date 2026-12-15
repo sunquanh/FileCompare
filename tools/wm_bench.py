@@ -757,17 +757,52 @@ def _warm_model():
         pass
 
 
+def _wrap_lama_tiles():
+    """数每个用例跑了几块 LaMa tile；没装/没模型时返回 None。"""
+    try:
+        import dedup_watermark_lama as lama
+        if not lama.available():
+            return None
+        orig = lama._run_tile
+    except Exception:
+        return None
+    counter = {"n": 0}
+
+    def counted(*args, **kwargs):
+        counter["n"] += 1
+        return orig(*args, **kwargs)
+
+    lama._run_tile = counted
+    return counter, orig
+
+
 def run(cases_dir, sens=0.0):
     cases_dir = Path(cases_dir)
     rows = []
     _warm_model()
-    for case in sorted(p for p in cases_dir.iterdir() if p.is_dir()):
-        if not (case / "input.png").is_file():
-            continue
-        rows.append(evaluate(case, sens=sens))
-        box_row = evaluate_box(case, sens=sens)
-        if box_row is not None:
-            rows.append(box_row)
+    wrapped = _wrap_lama_tiles()
+    counter = wrapped[0] if wrapped else None
+    try:
+        for case in sorted(p for p in cases_dir.iterdir() if p.is_dir()):
+            if not (case / "input.png").is_file():
+                continue
+            if counter is not None:
+                counter["n"] = 0
+            row = evaluate(case, sens=sens)
+            if counter is not None:
+                row["lama_tiles"] = counter["n"]
+            rows.append(row)
+            if counter is not None:
+                counter["n"] = 0
+            box_row = evaluate_box(case, sens=sens)
+            if box_row is not None:
+                if counter is not None:
+                    box_row["lama_tiles"] = counter["n"]
+                rows.append(box_row)
+    finally:
+        if wrapped:
+            import dedup_watermark_lama as lama
+            lama._run_tile = wrapped[1]
     return rows
 
 
@@ -808,7 +843,7 @@ def summarize(rows):
 def print_table(rows, summary):
     print(f"{'用例':<20}{'类':<8}{'状态':<13}{'err':>7}{'hit':>7}"
           f"{'damage':>9}{'fp':>9}{'残留块':>7}{'残留面':>8}{'黄>15':>7}"
-          f"{'解冷':>7}{'字B-R':>9}{'芯/边':>11}{'秒':>6}  detail")
+          f"{'解冷':>7}{'字B-R':>9}{'芯/边':>11}{'tile':>5}{'秒':>6}  detail")
     for r in rows:
         err = "-" if r["err_ratio"] is None else f"{r['err_ratio']:.2f}"
         fp = "-" if r["fp"] is None else f"{r['fp']:.4f}"
@@ -822,9 +857,11 @@ def print_table(rows, summary):
                     else f"{r['ink_bmr0']:.0f}->{r['ink_bmr']:.0f}")
             vis = (f"{r['vis_n']:>7}{r['vis_area']:>8.2f}{r['left15']:>7.2f}"
                    f"{r['cold']:>7.2f}{cast:>9}{ce:>11}")
+        tile = r.get("lama_tiles")
+        tile_s = "-" if tile is None else str(tile)
         print(f"{r['case']:<20}{r['kind']:<8}{r['status']:<13}{err:>7}"
-              f"{r['hit']:>7.2f}{r['damage']:>9.4f}{fp:>9}{vis}{r['sec']:>6.1f}"
-              f"  {r['detail'][:34]}{flag}")
+              f"{r['hit']:>7.2f}{r['damage']:>9.4f}{fp:>9}{vis}{tile_s:>5}"
+              f"{r['sec']:>6.1f}  {r['detail'][:34]}{flag}")
     print(f"\n合计 {summary['n']} 例：err 均值 {summary['err_mean']}"
           f"（{summary['err_n']} 例有真值）· hit 均值 {summary['hit_mean']}"
           f" · 最大误伤 {summary['damage_max']:.4f}"

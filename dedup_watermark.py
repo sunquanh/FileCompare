@@ -2648,6 +2648,27 @@ def _inpaint_white_marks(arr, mask, method="auto"):
         return None, "error"
 
 
+def _white_touchup(filled, box):
+    """把补完还认得出的浅淡笔画按周围底色抹平，返回 (图, 改了几个像素)。
+
+    只留 4% 淡影时再跑一遍 LaMa 要十几秒还会出接缝；改用同一套白字笔画
+    判据找出剩下的笔画，拿笔画外一圈的模糊底色盖回去。只动笔画像素，
+    四周纹理不碰；一笔都认不出就返回原图和 0。
+    """
+    y0, y1, x0, x1 = box_pixels(box, filled.shape[1], filled.shape[0])
+    crop = filled[y0:y1, x0:x1].astype(np.float32)
+    got, _ = _white_candidates(crop, np.zeros(crop.shape[:2], dtype=bool),
+                               cycles=1)
+    if got is None or int(got.sum()) < 30:
+        return filled, 0
+    bg, _ = _box_blur_known(crop, ~_grow_mask(got, 2), 5)
+    out = np.array(filled, dtype=np.uint8, copy=True)
+    sub = out[y0:y1, x0:x1]
+    sub[got] = np.rint(np.clip(np.asarray(bg, dtype=np.float32)[got],
+                               0, 255)).astype(np.uint8)
+    return out, int(got.sum())
+
+
 def _white_fill(arr, box, det, method):
     """白字按笔画补：掩膜 → 补 → 量残留；还认得出笔画就并进掩膜再补一遍。
 
@@ -2681,9 +2702,15 @@ def _white_fill(arr, box, det, method):
     if before and after > before * _WHITE_LEFTOVER_MAX:
         return (None, "white-partial",
                 f"补完还剩 {after / before:.0%} 的白字笔画"
-                "（掩膜盖不全），已回退未改动；"
-                "请用「更多选项 → 整块补图」")
+                "（掩膜盖不全），只解掉一部分，已回退未改动；"
+                "如需整块重画，请用「更多选项 → 整块补图」")
     pct = after / before if before else 0.0
+    if before and _WHITE_RETRY_MIN < pct <= _WHITE_LEFTOVER_MAX:
+        touched, _n = _white_touchup(filled, box)
+        after3 = _white_stroke_px(touched, box)
+        if after3 < after:
+            filled, after = touched, after3
+            pct = after / before
     note = "，把漏掉的笔画并进掩膜又补了一遍" if used is not white else ""
     tail = f"，框里还剩 {pct:.0%} 淡影" if pct > _WHITE_RETRY_MIN else ""
     return (filled, "inpaint-white",
@@ -2705,7 +2732,8 @@ def reconstruct_light(arr, box, det=None, method="auto", allow_inpaint=True,
     - 残留 >30% 且是白字 → 按笔画补 ("inpaint-white")；盖不全/没模型时
       "white-partial" / "white-needs-inpaint"，原样返回；
     - 残留 >30% → 整块补 ("inpaint-residual", ...)，纹理被重建；
-    - 反解说干净、但白字笔画判据还认得出 >10% → 按笔画补；补不了就把
+    - 反解/小补后白字笔画判据还认得出 >10%（用户框）或 3%~10%（网格格子）
+      → 按笔画补；网格格子补后与反解结果各混一半压住偏色；补不了就把
       反解结果留下、报 "white-partial"（改了一半，不算清）；
     - 框占图超 70%（undo 内部拒掉）→ ("rejected", "框过大，不处理")。
     返回 (fixed, action, detail)：action 是 unblend / fill /
@@ -2780,27 +2808,47 @@ def reconstruct_light(arr, box, det=None, method="auto", allow_inpaint=True,
     # 认不出来，笔画却还在（实测深色底那张：报「反解干净」，白字笔画还剩
     # 40%，画面上的字没掉）。这里换白字自己的判据再在最终结果上量一次；
     # 还认得出就按笔画补，补不了就留着已经做的那一半、如实报 partial。
-    # 只给用户框：一键抠的格子是机器切的，反解半截的格子再交给 LaMa
-    # 补笔画，实测反而弄脏（人像那张自动路 err 0.19 → 0.39）。格子上的
-    # 结论交给最后的复检（_verify_light_watermark），不在格子里改路线。
     # 补前笔画少于 _WHITE_STROKE_MIN 不当回事：那点像素是噪点或高光，
     # 拿它当“字还剩”会让正常照片一个个报未处理。
-    if det.source == "box":
+    if det.source in ("box", "grid"):
         before_px = _white_stroke_px(arr, box)
         if before_px >= _WHITE_STROKE_MIN:
             after_px = _white_stroke_px(result, box)
-            # 只认“变少了却没少到一成”：补完反而多出笔画，说明这批像素只是
-            # 反解/小补改变了亮度重心（实测代码页的框：报出 119% 的残留），
-            # 不是真的剩字。
-            if before_px * _WHITE_LEFTOVER_MAX < after_px <= before_px:
+            # 只认“变少了”：补完反而多出笔画，说明这批像素只是反解/小补
+            # 改变了亮度重心（实测代码页的框：报出 119% 的残留），不是真剩字。
+            # 用户框留 10% 以内算干净；网格格子反解后还剩 3%~10% 笔画
+            # （实测牛仔布格子 6.6%/6.9%）才试一次白字补，不然一键抠只能
+            # 走到小幅小补（err 0.25，用户框 0.07）。超过 10% 的格子多是
+            # 蓝天/云这类非白字（实测 photo_blue_sky 比例 11%~42%，硬补
+            # damage 0→0.038），不试；白字判据没认出字（waction None）
+            # 也保持原路，不把半截格子交给 LaMa。
+            if det.source == "grid":
+                hit = (before_px * _WHITE_RETRY_MIN < after_px
+                       <= before_px * _WHITE_LEFTOVER_MAX)
+            else:
+                hit = before_px * _WHITE_LEFTOVER_MAX < after_px <= before_px
+            if hit:
                 # 前面试过就不再补一遍（LaMa 一次要几秒）
                 if white_result is None:
                     white_result = _white_fill(arr, box, det, method)
                 filled, waction, wdetail = white_result
                 if waction == "inpaint-white":
+                    if det.source == "grid":
+                        # 格子里的白字补图与反解结果各混一半：单用 LaMa 实测
+                        # 发冷像素 0.26→0.283（基线容差外），混回一半压住
+                        # 偏色，同时保住大部分去除效果
+                        mixed = np.rint(
+                            filled.astype(np.float32) * 0.5
+                            + result.astype(np.float32) * 0.5
+                        ).astype(np.uint8)
+                        return mixed, waction, wdetail
                     return filled, waction, wdetail
-                note = (f"；{wdetail}"
-                        if waction == "white-needs-inpaint" else "")
+                if det.source == "grid" and waction is None:
+                    return result, action, detail
+                if waction == "white-needs-inpaint":
+                    note = f"；{wdetail}"
+                else:
+                    note = "；如需整块重画，请用「更多选项 → 整块补图」"
                 return (result, "white-partial",
                         f"框里还认得出 {after_px / before_px:.0%} 的白字笔画，"
                         f"只解掉一部分（掩膜盖不全），已保留反解结果{note}")
@@ -3772,7 +3820,8 @@ def _verify_light_watermark(arr):
     return LightStatus(
         "partial",
         f"处理后仍有 {len(dets)} 个水印区残留（检出分数 {top:.2f}，"
-        "越接近 1 越可能是轻微残留）")
+        "越接近 1 越可能是轻微残留）；可用残留框再试，"
+        "或用「更多选项 → 整块补图」")
 
 
 def remove_light_file(src, dst=None, quality: int = 95, boxes=None,
