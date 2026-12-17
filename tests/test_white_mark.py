@@ -223,7 +223,7 @@ class TestWhiteDecision(unittest.TestCase):
                                   side_effect=[(self.arr, ""),
                                                (self.arr, "")]), \
                 mock.patch.object(W, "_white_stroke_px",
-                                  side_effect=[1000, 700, 600]):
+                                  side_effect=[1000, 700, 600, 600]):
             fixed, action, detail = W.reconstruct_light(
                 self.arr, self.box, det=self.det)
         self.assertEqual(action, "white-partial", detail)
@@ -329,7 +329,7 @@ class TestWhiteDecision(unittest.TestCase):
         fill.assert_not_called()
 
     def test_grid_white_leftover_fills(self):
-        # 一键抠格子反解后还剩 5% 白字笔画（判据认出白字）：也试白字补，
+        # 一键抠格子反解后还剩一半白字笔画（判据认出白字）：也试白字补，
         # 压掉大格子只能小幅小补的差距（实测牛仔布 auto err 0.25→0.16）
         y0, y1, x0, x1 = W.box_pixels(self.box, WIDTH, HEIGHT)
         residual = np.zeros(self.arr.shape[:2], bool)
@@ -342,7 +342,7 @@ class TestWhiteDecision(unittest.TestCase):
                                   return_value=(self.clean, "inpaint-white",
                                                 "白字水印已按笔画补掉")) as fill, \
                 mock.patch.object(W, "_white_stroke_px",
-                                  side_effect=[1000, 50]):
+                                  side_effect=[1000, 500]):
             fixed, action, detail = W.reconstruct_light(
                 self.arr, self.box, det=det, allow_inpaint=False)
         self.assertEqual(action, "inpaint-white", detail)

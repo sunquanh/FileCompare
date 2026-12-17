@@ -1595,18 +1595,63 @@ def _project_light_watermark(rgb: np.ndarray, tint: str, ref=None,
         return undo_light_watermark(rgb, tint=tint, ref=ref, mask=mask)
     d = ray / norm
     dev = arr - paper
-    proj = np.einsum("ijk,k->ij", dev, d)
+    raw_proj = np.einsum("ijk,k->ij", dev, d)
+    src_luma = np.tensordot(arr, _LUMA_WEIGHTS, axes=([2], [0]))
+    # 深色墨迹（正文、代码、表格线）不能按纸面投影扣：它的 (I-B̂) 是墨迹自身
+    # 的暗，不是水印。d 常常几乎是 -B（实测 (0.06,-0.08,-0.995)），拿墨迹的
+    # 大投影去扣等于往蓝通道里灌 200 多级：绿色数字 (29,85,50) 被扣成
+    # (17,100,240)、红色字符串变紫。和 undo_light_watermark 的亮度门对齐：
+    # luma<150 的像素不参与投影，改走下面的“墨迹按扩散 α 反解”。
+    ink = src_luma < 150.0
+    paper_px = keep & ~ink
     # 封顶：局部纸色估错（掩膜外沿、纸色突变）时不让单个像素扣出一大口
-    cap = max(24.0, 1.6 * float(np.percentile(proj[keep], 99.0)))
-    proj = np.clip(proj, 0.0, cap)
-    proj[~unknown] = 0.0
+    cap = (max(24.0, 1.6 * float(np.percentile(raw_proj[paper_px], 99.0)))
+           if bool(paper_px.any()) else 24.0)
+    proj = np.clip(raw_proj, 0.0, cap)
+    proj[~unknown | ink] = 0.0
+    # 方向门：黄色水印只会把 R、G 相对纸面抬高（不会“更绿”）。彩色文字
+    # （绿色数字、红色字符串）的抗锯齿边比纸面更绿也更暗，它们被检测掩膜
+    # 沾到时会顺着 -B 方向被灌蓝（实测绿色数字边缘 (123,175,156)→蓝 240）。
+    proj[dev[..., 0] < dev[..., 1] - 8.0] = 0.0
     out = arr - proj[..., None] * d
     np.clip(out, 0, 255, out=out)
     # 护栏：别把像素扣得比原图暗太多（纸色/方向估偏时）
-    src_luma = np.tensordot(arr, _LUMA_WEIGHTS, axes=([2], [0]))
     fixed_luma = np.tensordot(out, _LUMA_WEIGHTS, axes=([2], [0]))
     too_dark = (proj > 0) & (fixed_luma < src_luma - 40.0)
     out[too_dark] = arr[too_dark]
+    # 墨迹上的水印：I = (1-α)B_ink + αW 在墨迹上同样成立，只是 B_ink 是墨
+    # 色不是纸色，没法逐像素解。α 是水印自身的透明度（同一笔处处相同），
+    # 从周围“离墨迹 2 像素以外”的纸面水印像素扩散过来，再按 (I-αW)/(1-α)
+    # 反解——墨迹颜色按原比例恢复，不发蓝、不发紫。只从离墨迹远一点的纸面
+    # 取 α：紧贴彩色字的那一圈抗锯齿常被误检成水印，拿它会把没被水印压到
+    # 的字也压黑（实测绿色数字被压到 (5,79,27)）。
+    ink_hit = ink & unknown
+    if ink_hit.any():
+        near_ink = _grow_mask(ink, 2)
+        scale = np.linalg.norm(
+            np.asarray(base, dtype=np.float32)[None, None, :] - paper, axis=2)
+        alpha = np.where(keep & ~near_ink & unknown,
+                         np.clip(raw_proj, 0.0, cap)
+                         / np.maximum(scale, 8.0), 0.0)
+        known = alpha > 0.0
+        if known.any():
+            a_fill, cnt = _box_blur_known(alpha.astype(np.float32),
+                                          known, 6)
+            a_fill = np.asarray(a_fill, dtype=np.float32)[..., 0]
+            cnt = np.asarray(cnt).reshape(a_fill.shape)
+            wref = np.asarray(base, dtype=np.float32)
+            a_ink = np.where(ink_hit & (cnt > 0),
+                             np.clip(a_fill, 0.0, 0.6), 0.0)
+            # 色域上限：反解后任何通道不能为负 → α ≤ min_c(I_c / W_c)
+            cap_a = np.min(arr / np.maximum(wref[None, None, :], 1.0),
+                           axis=2)
+            a_ink = np.minimum(a_ink, cap_a * 0.85)
+            a_ink[a_ink < 0.03] = 0.0
+            use = a_ink > 0.0
+            if use.any():
+                denom = np.maximum(1.0 - a_ink, 0.05)[..., None]
+                rec = (arr - a_ink[..., None] * wref) / denom
+                out = np.where(use[..., None], np.clip(rec, 0, 255), out)
     return out.astype(np.uint8)
 
 
@@ -2495,7 +2540,15 @@ def _white_candidates(crop, seed, cycles=3):
       111，拿 130 当门会把压在头发上的那个字整个漏掉（实测“测试水印”的
       “印”字漏了，补完只剩它一个还站着）。
     * 颜色比底色“淡”：白字盖到哪里，那里就变淡；亮面反光（蓝裙子上的高光）
-      本身就带色，靠这一条排掉。
+      本身就带色，靠这一条排掉。底色本身近乎无色（深色头发、阴影、灰底）或
+      很艳（蓝裙、牛仔布、草地）时“比底色淡一点”不成立（深色底色度只有几
+      个点，噪声就能抵消；艳底色度 100 叠白后仍有 70，过不了绝对门 45），
+      这两类改看“三通道各自反解出的 α 一致且在半透明区间”——白覆盖对三个
+      通道是同一个 α，彩色反光/高光不是（实测深色底覆盖 0.22→0.91、艳底
+      人像“测试水印”/徽标漏掉的“成”字和框线都补回来了）。补充分支只给
+      底色亮度 <190 的像素：亮纸面（屏摄代码页约 205）上 255-底色 只剩十
+      几级，字边抗锯齿的几级波动会被放大成 α≈0.2 的“白字”，实测会把整页
+      纸边和黄色水印边缘全选进来（12,885 像素，其中 1 万是误检）。
     * α 封顶 0.55：半透明白字落在这一档，不透明的白（衣服、云）不动。
     * 比当地底色亮过 8：边界抬低一点（实试过 4）选出来的是反光和淡纹理，
       不是字，回退成 8。
@@ -2505,16 +2558,51 @@ def _white_candidates(crop, seed, cycles=3):
     for _ in range(cycles):
         bg, _ = _box_blur_known(crop, ~_grow_mask(seed, 3), 10)
         bg = np.asarray(bg, dtype=np.float32)
+        luma = np.tensordot(crop, _LUMA_WEIGHTS, axes=([2], [0]))
+        luma_bg = np.tensordot(bg, _LUMA_WEIGHTS, axes=([2], [0]))
+        # 深色内容（正文笔画、表格线）会把周围底色拉暗，紧贴它的亮边因此被
+        # 算成 α 0.15~0.3 的“白字”；先把“比当地底色暗 35 级”的像素也排除
+        # 出铺底样本、重估一遍底色（屏摄代码页框选实测笔画计数 6,081 →
+        # 453，回到基线“没有白字”的量级）。压在黑发上的白字不受影响：
+        # 它的当地底色本来就是黑发。
+        dark = luma < luma_bg - 35.0
+        if dark.any():
+            known = ~(_grow_mask(seed, 3) | _grow_mask(dark, 2))
+            bg = np.asarray(_box_blur_known(crop, known, 10)[0], dtype=np.float32)
+            luma_bg = np.tensordot(bg, _LUMA_WEIGHTS, axes=([2], [0]))
         d = _WHITE_REF - bg
         alpha = np.clip(np.sum((crop - bg) * d, axis=2)
                         / np.maximum(np.sum(d * d, axis=2), 1.0), 0.0, 0.98)
         mx, mn = crop.max(axis=2), crop.min(axis=2)
         chroma = mx - mn
         chroma_bg = bg.max(axis=2) - bg.min(axis=2)
-        luma = np.tensordot(crop, _LUMA_WEIGHTS, axes=([2], [0]))
-        luma_bg = np.tensordot(bg, _LUMA_WEIGHTS, axes=([2], [0]))
-        raw = ((alpha > 0.04) & (alpha < 0.55) & (chroma < 45.0)
-               & (chroma < chroma_bg - 4.0) & (luma > luma_bg + 8.0))
+        base = ((alpha > 0.04) & (alpha < 0.55) & (chroma < 45.0)
+                & (chroma < chroma_bg - 4.0) & (luma > luma_bg + 8.0))
+        # 深色底/艳底的补充分支（原判据原样保留，只做并集）：
+        denom = np.maximum(255.0 - bg, 8.0)
+        ach = (crop - bg) / denom
+        amin = ach.min(axis=2)
+        amax = ach.max(axis=2)
+        white_ish = (amin > 0.03) & (amax - amin < 0.16)
+        neutral_bg = chroma_bg < 20.0
+        desat = ((chroma < chroma_bg - 4.0)
+                 | (neutral_bg & (chroma < 45.0))
+                 | ((~neutral_bg)
+                    & (chroma < chroma_bg * (1.0 - 0.4 * alpha) + 4.0)))
+        alt = ((alpha > 0.04) & (alpha < 0.55) & white_ish & desat
+               & (luma > luma_bg + 8.0) & (luma_bg < 190.0))
+        raw = base | alt
+        # 紧贴深色内容（正文笔画、表格线）的亮边不是白字：底色被深色拉低后
+        # 那几级抗锯齿会被算成 α 0.15~0.3 的“白字”（屏摄代码页框选实测
+        # 12,885 像素里一万个是字边，整页纸边全被选进来）。判据是“比当地
+        # 底色暗 35 级以上”，不是绝对亮度——压在黑发上的白字，当地底色
+        # 本来就是黑发，不会把自己挡住。
+        near = _grow_mask(luma < luma_bg - 35.0, 2)
+        if near.any():
+            raw &= ~near
+        # 亮纸面（屏摄代码页约 205）上 255-底色 只剩十几级，字边抗锯齿的几级
+        # 波动会被放大成 α≈0.2 的“白字”，实测会把整页纸边和黄色水印边缘全
+        # 选进来；补充分支只给底色亮度 <190 的像素。
         raw_frac = float(raw.mean())
         got = _thin_strokes(raw)
         if not got.any():
@@ -2543,8 +2631,10 @@ def _white_mark_mask(arr, box, det):
         return None
     crop = arr[y0:y1, x0:x1].astype(np.float32)
     got, raw_frac = _white_candidates(crop, det.mask[y0:y1, x0:x1])
-    # 超过框的两成不是字，是整块亮面（白衣服、天空）
-    if got is None or raw_frac > 0.20:
+    # 超过框的一半不是字，是整块亮面（白衣服、天空）。门从两成放到五成：
+    # 框紧贴大字时真字本来就能占到框的两三成（实测深色底“WATERMARK”占
+    # 21%、人像“AI生成”徽标含框线占 29%），两成的门会把它们整框拒掉。
+    if got is None or raw_frac > 0.50:
         return None
     # 笔画密度是这道门的主判据：真字是连成条的（实测这种白字 0.98~0.99），
     # 照片里的高光/纹理选出来的是散点（0.0~0.5）。不能拿“和检测掩膜重叠”
@@ -2573,7 +2663,20 @@ def _white_mark_mask(arr, box, det):
     flat[y0:y1, x0:x1] = (_local_std(luma, 6)[y0:y1, x0:x1]
                            < _WHITE_FLAT_STD)
     full = _grow_mask(got_full, 5)
-    full |= _grow_mask(got_full & flat, _WHITE_FLAT_GROW)
+    extra = _grow_mask(got_full & flat, _WHITE_FLAT_GROW)
+    full |= extra
+    if det.source == "grid":
+        # 网格格子铺的是整张图的一角，平坦区多让 11 像素会把相邻笔画连成一整块
+        # （实测天空格掩膜 10.9 万像素、合成大字格 5.7 万，是笔画的 7~10 倍），
+        # 补出来就是一大片重画。外扩超过笔画 5 倍时退回只扩 5 像素（实测人像
+        # 三个框是 3.1~5.0 倍，不受影响）；连只扩 5 像素都超过 5 倍，说明这格
+        # 铺满大字或整片亮面，按笔画补会把字缝间的背景一并抹掉（实测合成大字
+        # 那一格掩膜 3 万像素只盖住 4.4 千真字，误伤 0.034→0.092），不补。
+        g5 = _grow_mask(got_full, 5)
+        if int(full.sum()) > int(got_full.sum()) * 5.2:
+            full = g5
+        if int(full.sum()) > int(got_full.sum()) * 5.2:
+            return None
     return full
 
 
@@ -2616,17 +2719,28 @@ def _white_widen(filled, box, mask):
     return mask | add
 
 
-def _white_stroke_px(arr, box):
+def _white_stroke_px(arr, box, ref=None):
     """框里“像白字笔画”的像素数；补前补后各量一次就是残留比。
 
     用和造掩膜同一套判据（亮 8、α 0.04~0.55、比底色淡、细笔画），只跑一轮：
     这里要的是量，不是收敛后的掩膜。没有“已知笔画”可排，整个框都当底色估。
+    ref 给了就只数“和 ref 几乎逐像素相同”的那些（差 ≤2 级）：补完还认得出
+    的笔画有两种——被掩膜漏掉、根本没动过的真残留，和模型在掩膜里补出来的
+    高光/褶皱。前者才算“掩膜盖不全”；后者不该把已经补干净的结果退回去
+    （实测人像右框补后认出的 1,675 个像素里 1,674 个在掩膜内，是裙子褶皱
+    和手臂亮边，漏在掩膜外、和原图一样的只有 1 个）。
     """
     y0, y1, x0, x1 = box_pixels(box, arr.shape[1], arr.shape[0])
     crop = arr[y0:y1, x0:x1].astype(np.float32)
     got, _ = _white_candidates(crop, np.zeros(crop.shape[:2], dtype=bool),
                                cycles=1)
-    return 0 if got is None else int(got.sum())
+    if got is None:
+        return 0
+    if ref is not None:
+        diff = np.abs(arr[y0:y1, x0:x1].astype(np.int16)
+                      - ref[y0:y1, x0:x1].astype(np.int16)).max(axis=2)
+        got = got & (diff <= 2)
+    return int(got.sum())
 
 
 def _inpaint_white_marks(arr, mask, method="auto"):
@@ -2669,7 +2783,7 @@ def _white_touchup(filled, box):
     return out, int(got.sum())
 
 
-def _white_fill(arr, box, det, method):
+def _white_fill(arr, box, det, method, mask_src=None):
     """白字按笔画补：掩膜 → 补 → 量残留；还认得出笔画就并进掩膜再补一遍。
 
     返回 (结果图 | None, action, detail)。框里不是白字时三个都是 None，调用方
@@ -2679,8 +2793,11 @@ def _white_fill(arr, box, det, method):
     重试只因为主掩膜偶尔漏笔画（压在浅皮肤上的那几笔对比度太低）。第二遍
     从原图重新补（不是在补后图上叠），只有比第一遍更干净时才用它：实测再补
     一遍有少数情形反而在光滑皮肤上多出亮条，那就保留第一遍的结果。
+    mask_src 给了就按它认白字笔画（网格逐格处理时传原图），补图仍然在
+    arr 上做。
     """
-    white = _white_mark_mask(arr, box, det)
+    white = _white_mark_mask(
+        arr if mask_src is None else mask_src, box, det)
     if white is None:
         return None, None, None
     before = _white_stroke_px(arr, box)
@@ -2699,11 +2816,16 @@ def _white_fill(arr, box, det, method):
         after2 = _white_stroke_px(again, box) if again is not None else None
         if after2 is not None and after2 < after:
             filled, after, used = again, after2, wide
+    left = after
     if before and after > before * _WHITE_LEFTOVER_MAX:
-        return (None, "white-partial",
-                f"补完还剩 {after / before:.0%} 的白字笔画"
-                "（掩膜盖不全），只解掉一部分，已回退未改动；"
-                "如需整块重画，请用「更多选项 → 整块补图」")
+        # 认得出的笔画里可能大半是模型在掩膜里补出来的褶皱/高光：只有“和
+        # 补前逐像素相同”的才是掩膜没盖到的真残留（见 _white_stroke_px）
+        left = _white_stroke_px(filled, box, ref=arr)
+        if left > before * _WHITE_LEFTOVER_MAX:
+            return (None, "white-partial",
+                    f"补完还剩 {left / before:.0%} 的白字笔画"
+                    "（掩膜盖不全），只解掉一部分，已回退未改动；"
+                    "如需整块重画，请用「更多选项 → 整块补图」")
     pct = after / before if before else 0.0
     if before and _WHITE_RETRY_MIN < pct <= _WHITE_LEFTOVER_MAX:
         touched, _n = _white_touchup(filled, box)
@@ -2711,14 +2833,16 @@ def _white_fill(arr, box, det, method):
         if after3 < after:
             filled, after = touched, after3
             pct = after / before
+            left = min(left, after)
     note = "，把漏掉的笔画并进掩膜又补了一遍" if used is not white else ""
-    tail = f"，框里还剩 {pct:.0%} 淡影" if pct > _WHITE_RETRY_MIN else ""
+    tail_pct = left / before if before else 0.0
+    tail = f"，框里还剩 {tail_pct:.0%} 淡影" if tail_pct > _WHITE_RETRY_MIN else ""
     return (filled, "inpaint-white",
             f"白字水印已按笔画补掉（{int(used.sum()):,} 像素{note}{tail}）")
 
 
 def reconstruct_light(arr, box, det=None, method="auto", allow_inpaint=True,
-                      source="box", sens=0.0):
+                      source="box", sens=0.0, orig=None):
     """重建决策：检测和重建之间唯一的分叉点。
 
     输入检测记录（没给就现检），按同一套规则决定反解、补残影还是整块补，
@@ -2743,6 +2867,9 @@ def reconstruct_light(arr, box, det=None, method="auto", allow_inpaint=True,
     反解那一步）、white-needs-inpaint 是“没动”，两个都不能记成已清。
     det 是在原图上探出的检测（remove_light_file 的框路径先在原图探、
     再在当前图上反解）；det 为 None 时在 arr 上现检。
+    orig 是还没动过的原图（一键抠网格逐格处理时才给）：白字掩膜要按原图
+    认笔画——格与格有 25% 重叠，前几格补过的像素在 arr 上已经没字了，拿
+    arr 认笔画密度会掉下去（实测牛仔布第二格 0.97→0.81 被拒）。
     """
     height, width = arr.shape[:2]
     y0, y1, x0, x1 = box_pixels(box, width, height)
@@ -2789,7 +2916,7 @@ def reconstruct_light(arr, box, det=None, method="auto", allow_inpaint=True,
     # 整图护栏（并集占比）在更前面，纹理多的照片进不来这里。
     white_result = None
     if det.source in ("box", "grid") and residual.any() and frac > 0.3:
-        white_result = _white_fill(arr, box, det, method)
+        white_result = _white_fill(arr, box, det, method, mask_src=orig)
         filled, action, detail = white_result
         if action is not None:
             return (unchanged if filled is None else filled), action, detail
@@ -2816,21 +2943,21 @@ def reconstruct_light(arr, box, det=None, method="auto", allow_inpaint=True,
             after_px = _white_stroke_px(result, box)
             # 只认“变少了”：补完反而多出笔画，说明这批像素只是反解/小补
             # 改变了亮度重心（实测代码页的框：报出 119% 的残留），不是真剩字。
-            # 用户框留 10% 以内算干净；网格格子反解后还剩 3%~10% 笔画
-            # （实测牛仔布格子 6.6%/6.9%）才试一次白字补，不然一键抠只能
-            # 走到小幅小补（err 0.25，用户框 0.07）。超过 10% 的格子多是
-            # 蓝天/云这类非白字（实测 photo_blue_sky 比例 11%~42%，硬补
-            # damage 0→0.038），不试；白字判据没认出字（waction None）
-            # 也保持原路，不把半截格子交给 LaMa。
+            # 用户框反解后还剩 10% 以上笔画才试一次白字补；网格格子门槛放到
+            # 30%：判据修好之前它看不见深色/艳底上的白字（牛仔布格子只量出
+            # 6.6%/6.9%），10% 的上限现在会把真白字全挡在门外（实测牛仔布
+            # 反解后剩 46%、深色底 35%~47%，一键抠直接退化）；蓝天/云那几格
+            # 量出来是 12%~22%（硬补 damage 0→0.038），仍进不来。白字判据
+            # 没认出字（waction None）也保持原路，不把半截格子交给 LaMa。
             if det.source == "grid":
-                hit = (before_px * _WHITE_RETRY_MIN < after_px
-                       <= before_px * _WHITE_LEFTOVER_MAX)
+                hit = before_px * 0.30 < after_px <= before_px
             else:
                 hit = before_px * _WHITE_LEFTOVER_MAX < after_px <= before_px
             if hit:
                 # 前面试过就不再补一遍（LaMa 一次要几秒）
                 if white_result is None:
-                    white_result = _white_fill(arr, box, det, method)
+                    white_result = _white_fill(arr, box, det, method,
+                                               mask_src=orig)
                 filled, waction, wdetail = white_result
                 if waction == "inpaint-white":
                     if det.source == "grid":
@@ -3454,7 +3581,8 @@ def _clean_light_core(rgb: np.ndarray, sens: float = 0.0):
         notes = []
         for det in dets:
             fixed, action, detail = reconstruct_light(
-                out, det.box, det=det, allow_inpaint=False, sens=sens)
+                out, det.box, det=det, allow_inpaint=False, sens=sens,
+                orig=rgb)
             if action in ("unblend", "fill", "inpaint-white"):
                 out = fixed
                 changed += 1
@@ -3649,7 +3777,9 @@ def _residual_boxes(before: np.ndarray, after: np.ndarray,
         return (a[..., 0] + a[..., 1] - 2 * a[..., 2]).astype(np.float32)
 
     base = float(np.median(yellow(before)[ring]))
-    hot = keep & (yellow(after) - base > 15.0)
+    # 和 _left_residual_share 同一口径：深色墨迹不算黄残留，别把字本身框成残留
+    luma = np.tensordot(after, _LUMA_WEIGHTS, axes=([2], [0]))
+    hot = keep & (yellow(after) - base > 15.0) & (luma > 150.0)
     if int(hot.sum()) < 60:
         return []
     cell = max(8, int(round(max(height, width) / 200.0)))
@@ -3736,9 +3866,18 @@ def _left_residual_share(before: np.ndarray, after: np.ndarray,
         return (a[..., 0] + a[..., 1] - 2 * a[..., 2]).astype(np.float32)
     y0 = yellow(before)
     base = float(np.median(y0[ring]))
-    ink = mask & (y0 - base > 20.0)
+    # 深色墨迹（文字、代码、表格线）不算“黄残留”：水印压在墨迹上时按墨迹
+    # 自己的反解处理（_deyellow_text / 投影里的墨迹分支），而绿色数字这类
+    # 彩色字本来黄度就比纸面高（(29,85,50) 黄度 7 对纸面 -21），算进来会
+    # 把“字还是绿的”误报成“黄没解干净”——旧逻辑下甚至逼得反解去把绿字
+    # 灌蓝来让指标好看。
+    luma = np.tensordot(before, _LUMA_WEIGHTS, axes=([2], [0]))
+    paper_px = luma > 150.0
+    ink = mask & (y0 - base > 20.0) & paper_px
     if int(ink.sum()) < 200:
-        ink = mask
+        ink = mask & paper_px
+    if not ink.any():
+        return None
     return float((yellow(after)[ink] - base > 15.0).mean())
 
 
@@ -3806,12 +3945,14 @@ def _verify_light_watermark(arr):
     """处理后校验（只针对照片）：在输出图上用同一套网格检测再检一遍，
     确认水印真的没了。返回 None 表示通过，否则返回 partial。
 
-    文档不走这里：文档路径内部已经用同一套残影检测复检并补过，靠近
-    文字笔画的残留是按设计留下的（那是笔画抗锯齿，不是水印），这里
-    再报就是误报。平铺水印网格本身不认（格内上限 25%），校验也检不
-    出——那是检测的已知局限，不在这里硬报。
+    文档/纸面（拍屏代码页、文档照）不走这里：文档路径内部已经用同一套
+    残影检测复检并补过，靠近文字笔画的残留是按设计留下的（那是笔画抗
+    锯齿，不是水印）；纸面照上网格检测还会把彩色代码文字当成“残留水印”
+    报 partial（实测代码页截图反解后 looks_like_photo 翻成 True，7 格全
+    命中、分数 1.88，用户看到的就是“说没去干净”）。平铺水印网格本身不认
+    （格内上限 25%），校验也检不出——那是检测的已知局限，不在这里硬报。
     """
-    if not looks_like_photo(arr):
+    if not looks_like_photo(arr) or _paper_page(arr):
         return None
     dets = _grid_light_boxes(arr)
     if not dets:
