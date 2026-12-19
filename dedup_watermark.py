@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 from PIL import Image, ImageOps
 
 try:  # 和项目其余部分一样：HEIC 装了才支持
@@ -1020,8 +1021,12 @@ def _stroke_density(mask: np.ndarray, min_neighbours: int = 3) -> float:
 _PALE_LUMA = 140.0
 _PALE_CHROMA = 45.0
 _PALE_GREEN = 120
-# 整页带色偏时，“偏这个色”改按“比局部纸面黄多少”判（见 _tint_hit）
-_TINT_REL_MARGIN = 16.0
+# 整页带色偏时，“偏这个色”改按“比局部纸面黄多少”判（见 _tint_hit）。
+# 16→12：拍屏代码页上笔画与纸面的黄度差只有十几级，16 的门把半截笔画挡在
+# 掩膜外（召回 0.45→0.54）。此前不敢放到 12 是因为解冷会从 0.07 升到 0.11；
+# 现在投影带“黄度不低于纸面”护栏（见 _project_light_watermark），多解出来
+# 的像素不会再被扣成发蓝，实测 cold 反而从 0.077 降到 0.020。
+_TINT_REL_MARGIN = 12.0
 # 照片路径的整图护栏。网格检测逐格只占自己的一小块（格内 25% 上限），但九格
 # 加起来可以是很大一片：真实干净照片（毕业典礼、宿舍合影，1600×1200）实测
 # 并集 15%~18%，而且九格各投各的色系（蓝/绿/黄/深黄各来一份）；合成水印
@@ -1468,7 +1473,7 @@ def undo_light_watermark(rgb: np.ndarray, strength: float = 1.0,
 
 
 def _tile_paper(arr: np.ndarray, unknown: np.ndarray, tile: int = 48):
-    """分块取“水印外像素”的中位色当局部纸色 B̂。
+    """分块取“纸面像素”的中位色当局部纸色 B̂。
 
     为什么不用 _local_paper 的半径 12 盒滤波：拍屏大字水印的笔画十几像素宽，
     半径 12 的窗口落到笔画芯里可能一个已知像素都没有（实测 0.2% 的掩膜像素），
@@ -1476,8 +1481,114 @@ def _tile_paper(arr: np.ndarray, unknown: np.ndarray, tile: int = 48):
     暖，投影就会把纸也当成水印扣掉。分块中位在“这一块纸是什么颜色”这个尺度
     上是稳健的，块内被水印盖满时再从相邻块借。
 
+    三处防“纸色被水印污染”（拍屏代码页上块中位偏暖 10~20 级，投影就扣不
+    够、留下黄字影）：
+    - 块内只取纸面候选：亮、低饱和、离深色内容（正文/代码/表格线）2 像素
+      以外。文字的抗锯齿边很亮但偏彩，混进中位会把纸色拉蓝（实测有 -44 的块）。
+    - 纸面候选不足 24 个的块直接作废（整块是正文/代码/暗底），不再退回
+      “所有已知像素”——那会把深色文字（偏黄比纸高 8~10）算进中位。
+    - 贴着掩膜、块中位又明显高于 7×7 邻域中位（> +4.5，说明已知像素里大半
+      还是水印）的块判为污染，作废后由半径 2 块、1/d² 权重的归一化卷积从
+      干净块插值补进来；对线性光照渐变无偏，也能跨过 3 块宽的笔画。
+
     只给“方向投影”用，不参与逐像素 α 反解；块不用太大——48 px 已经比纸面
     的渐变尺度细。
+    """
+    height, width = arr.shape[:2]
+    unknown = np.asarray(unknown, dtype=bool)
+    known = ~unknown
+    if int(known.sum()) < 64:
+        return None
+    yel = (arr[..., 0] + arr[..., 1]) * 0.5 - arr[..., 2]
+    luma, chroma = _luma_chroma(arr)
+    # 纸面候选：亮、不艳、离深色内容 2 像素以外。色度上限按页面亮面中位放
+    # 宽——暖黄纸本身 chroma 就有 50，写死 35 会让整页一块纸面候选都没有
+    # （doc_slate_band 的框选整片带因此退化成普通反解，err 0.03→0.09）；只挡
+    # 比纸更艳的彩色内容（蓝色关键字、绿色数字）。
+    bright = known & (luma > 170.0)
+    if int(bright.sum()) >= 64:
+        ccap = max(35.0, float(np.median(chroma[bright])) + 8.0)
+        pale = bright & (chroma < ccap) & ~_grow_mask(luma < 150.0, 2)
+    else:
+        pale = np.zeros_like(known)
+    rows = -(-height // tile)
+    cols = -(-width // tile)
+    tiles = np.zeros((rows, cols, 3), dtype=np.float32)
+    tyel = np.zeros((rows, cols), dtype=np.float32)
+    good = np.zeros((rows, cols), dtype=bool)
+    near = np.zeros((rows, cols), dtype=bool)
+    for ty in range(rows):
+        y0, y1 = ty * tile, min(height, (ty + 1) * tile)
+        for tx in range(cols):
+            x0, x1 = tx * tile, min(width, (tx + 1) * tile)
+            if unknown[y0:y1, x0:x1].any():
+                near[ty, tx] = True
+            sel = pale[y0:y1, x0:x1]
+            if int(sel.sum()) < 24:
+                continue
+            sub = arr[y0:y1, x0:x1][sel]
+            ys = yel[y0:y1, x0:x1][sel]
+            tiles[ty, tx] = np.median(sub, axis=0)
+            tyel[ty, tx] = float(np.median(ys))
+            good[ty, tx] = True
+    if not good.any():
+        return None
+    # 7x7 邻域（336px）中位：对线性光照渐变无偏，又能跨过 3 块宽（144px）的笔画
+    gv = np.where(good, tyel, np.nan).astype(np.float32)
+    pad = np.pad(gv, 3, mode='constant', constant_values=np.nan)
+    win = sliding_window_view(pad, (7, 7)).reshape(rows, cols, 49)
+    has = np.isfinite(win).any(axis=2)
+    base = np.full((rows, cols), np.nan, dtype=np.float32)
+    if has.any():
+        base[has] = np.nanmedian(win[has], axis=1)
+    polluted = good & near & np.isfinite(base) & (tyel > base + 4.5)
+    good &= ~polluted
+    if not good.any():
+        return None
+    fill = np.median(tiles[good], axis=0)
+    # 污染块用“归一化卷积 + 距离权重”插值（半径 2 块，1/d^2 权重），比逐圈
+    # 4 邻域均值更贴纸面渐变：顶边暗角处纸色比下一行暖 4 级，借下一行会偏蓝
+    w8 = []
+    for dy in range(-2, 3):
+        for dx in range(-2, 3):
+            if dy == 0 and dx == 0:
+                continue
+            w8.append((dy, dx, 1.0 / (dy * dy + dx * dx)))
+    for _ in range(6):
+        if good.all():
+            break
+        acc = np.zeros_like(tiles)
+        cnt = np.zeros((rows, cols), dtype=np.float32)
+        for dy, dx, w in w8:
+            ys = slice(max(0, dy), rows + min(0, dy))
+            xs = slice(max(0, dx), cols + min(0, dx))
+            yd = slice(max(0, -dy), rows + min(0, -dy))
+            xd = slice(max(0, -dx), cols + min(0, -dx))
+            g = good[ys, xs]
+            acc[yd, xd] += tiles[ys, xs] * (g * w)[..., None]
+            cnt[yd, xd] += g * w
+        add = ~good & (cnt > 0)
+        if not add.any():
+            break
+        tiles[add] = acc[add] / cnt[add][:, None]
+        good |= add
+    tiles[~good] = fill
+    paper = np.empty((height, width, 3), dtype=np.float32)
+    for ty in range(rows):
+        y0, y1 = ty * tile, min(height, (ty + 1) * tile)
+        row = np.repeat(tiles[ty][None, :, :], y1 - y0, axis=0)
+        paper[y0:y1] = np.repeat(row, tile, axis=1)[:, :width]
+    return paper
+
+
+def _tile_paper_any(arr: np.ndarray, unknown: np.ndarray, tile: int = 48):
+    """分块取“所有已知像素”的中位色当局部背景。
+
+    给 _unblend_band（框选整片色带）用：框里可能是照片（皮肤、牛仔布、天空），
+    根本没有“纸面”，不能按 _tile_paper 的亮纸候选筛——实测人像白字框里亮
+    像素全是水印本身，按纸面筛会把背景估成白色、方向算错，白字框被误判成
+    “整片色带”走投影反解，白字变成橙蓝块（baseline 本来是白字按笔画补）。
+    这里保持旧口径：块内已知像素中位，块被盖满时用已知邻居均值补。
     """
     height, width = arr.shape[:2]
     known = ~np.asarray(unknown, dtype=bool)
@@ -1498,7 +1609,6 @@ def _tile_paper(arr: np.ndarray, unknown: np.ndarray, tile: int = 48):
             good[ty, tx] = True
     if not good.any():
         return None
-    # 整块被水印盖满：先记空，循环用“已知邻居的均值”补，纸色是平滑量
     fill = np.median(tiles[good], axis=0)
     while not good.all():
         acc = np.zeros_like(tiles)
@@ -1608,6 +1718,14 @@ def _project_light_watermark(rgb: np.ndarray, tint: str, ref=None,
     cap = (max(24.0, 1.6 * float(np.percentile(raw_proj[paper_px], 99.0)))
            if bool(paper_px.any()) else 24.0)
     proj = np.clip(raw_proj, 0.0, cap)
+    # 黄度下限护栏：暗角/阴影里的像素本身比纸暗，投影会把“暗”当成“黄”扣过头
+    # （顶边实测 178,188,187 → 178,191,228，黄度 -4→-43）；局部纸色估得偏暖时
+    # 也会这样。扣完的黄度不许低于纸面黄度 → proj ≤ (黄度-纸面黄度)/方向黄度分量。
+    yel = (arr[..., 0] + arr[..., 1]) * 0.5 - arr[..., 2]
+    pyel = (paper[..., 0] + paper[..., 1]) * 0.5 - paper[..., 2]
+    yel_d = float((d[0] + d[1]) * 0.5 - d[2])
+    if abs(yel_d) > 0.2:
+        proj = np.minimum(proj, np.maximum(0.0, (yel - pyel) / yel_d))
     proj[~unknown | ink] = 0.0
     # 方向门：黄色水印只会把 R、G 相对纸面抬高（不会“更绿”）。彩色文字
     # （绿色数字、红色字符串）的抗锯齿边比纸面更绿也更暗，它们被检测掩膜
@@ -1619,6 +1737,49 @@ def _project_light_watermark(rgb: np.ndarray, tint: str, ref=None,
     fixed_luma = np.tensordot(out, _LUMA_WEIGHTS, axes=([2], [0]))
     too_dark = (proj > 0) & (fixed_luma < src_luma - 40.0)
     out[too_dark] = arr[too_dark]
+    # 二次抑制：投影只扣掉沿 d 的分量，纸面上残留的正交偏黄仍会留下淡淡字影
+    # （拍屏页实测 30% 原本偏黄的笔画像素解完仍比局部纸色黄 6~10 级）。只动
+    # 离纸色很近的亮纸像素（|out-纸色|<24：彩色代码字、文字抗锯齿边离纸色
+    # 几十级，一概不碰，也不碰字边 1 像素内），把高出纸面黄度的部分再沿 d
+    # 压回去；封顶 14 级、留 1 级余量，不把纸扣冷。
+    if abs(yel_d) > 0.2:
+        out_yel = (out[..., 0] + out[..., 1]) * 0.5 - out[..., 2]
+        excess = out_yel - pyel - 1.0
+        close = np.abs(out - paper).max(axis=2) < 24.0
+        extra_sel = (unknown & ~ink & ~too_dark & (src_luma > 160.0)
+                     & close & (excess > 0.0) & ~_grow_mask(ink, 1))
+        if extra_sel.any():
+            extra = np.where(extra_sel,
+                             np.clip(excess / yel_d, 0.0, 14.0), 0.0)
+            out = out - extra[..., None] * d
+            np.clip(out, 0, 255, out=out)
+        # 页面级淡黄残留：投影只作用在掩膜外扩 2px 内，水印的大块淡笔画（拍屏
+        # 页上实测有一个直径 300px 的淡黄圆环，真值斜带之外、用户截图里同样
+        # 看得见）在掩膜外整片留着。只动“平滑亮纸面”（亮 >185、色度正常、
+        # 离深色内容 4px 以外、局部标准差 <2.2——彩色关键字、文字抗锯齿边全
+        # 被挡在外面），量它比局部纸面黄多少，半径 3 平滑后仍 >3 级的沿同一
+        # 条水印方向压回纸面黄度（封顶 16、留 0.8 级余量，不把纸扣冷）。
+        base_y = _local_paper_yellow(rgb, keep) * 0.5
+        _, chroma = _luma_chroma(rgb)
+        bright = src_luma > 185.0
+        if int(bright.sum()) >= 64:
+            ccap = max(35.0, float(np.median(chroma[bright])) + 8.0)
+            pale2 = (bright & (chroma < ccap) & (rgb[..., 1] >= 120)
+                     & ~_grow_mask(src_luma < 185.0, 4)
+                     & (_local_std(src_luma, 4) < 2.2))
+            if int(pale2.sum()) >= 100:
+                y_out = (out[..., 0] + out[..., 1]) * 0.5 - out[..., 2]
+                ex_map = y_out - base_y
+                ex_s = _box_blur_known(
+                    ex_map, np.ones(ex_map.shape, dtype=bool), 3)[0][..., 0]
+                sel2 = pale2 & (ex_s > 3.0)
+                if int(sel2.sum()) >= 100:
+                    ramp = np.clip((ex_s - 3.0) / 2.0, 0.0, 1.0)
+                    rem = np.where(sel2, ramp * np.maximum(ex_s - 0.8, 0.0),
+                                   0.0)
+                    extra2 = np.clip(rem / yel_d, 0.0, 16.0)
+                    out = out - extra2[..., None] * d
+                    np.clip(out, 0, 255, out=out)
     # 墨迹上的水印：I = (1-α)B_ink + αW 在墨迹上同样成立，只是 B_ink 是墨
     # 色不是纸色，没法逐像素解。α 是水印自身的透明度（同一笔处处相同），
     # 从周围“离墨迹 2 像素以外”的纸面水印像素扩散过来，再按 (I-αW)/(1-α)
@@ -2305,7 +2466,7 @@ def _unblend_band(rgb, det, box, sens=0.0):
         m[y0 - my0:y1 - my0, x0 - mx0:x1 - mx0] = src.mask[y0:y1, x0:x1]
         if int(m.sum()) < 200:
             return None
-        pp = _tile_paper(sub, _grow_mask(m, 2))
+        pp = _tile_paper_any(sub, _grow_mask(m, 2))
         if pp is None:
             return None
         r = _watermark_ray(sub, m, pp, src.tint)
@@ -2360,7 +2521,7 @@ def _unblend_band(rgb, det, box, sens=0.0):
         if int(new.sum()) == 0 or float(new.mean()) > 0.35:
             break
         mask = new
-        paper = _tile_paper(sub, _grow_mask(mask, 2))
+        paper = _tile_paper_any(sub, _grow_mask(mask, 2))
         if paper is None:
             return None
     proj = np.einsum("ijk,k->ij", sub - paper, d)
@@ -3754,6 +3915,54 @@ def _clean_light_core(rgb: np.ndarray, sens: float = 0.0):
     return first, LightStatus("clean", f"{tint}色水印已反解{checked}")
 
 
+def _local_paper_yellow(before: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """逐像素“局部纸面黄度”（r+g-2b），给残留判定当基准。
+
+    以前拿整条掩膜外环带的中位黄度当全图基准。白纸文档没问题，但拍屏照片
+    的底色有强渐变（左蓝右黄：实测同一张图左 -7、右 +18），环带中位落在偏
+    蓝那侧，右边本来正常的暖纸就被判成“还黄着”——拍屏代码页残留占比被抬
+    到 41%、残留框全画在右侧自然黄底上，真正只剩不到 1 成。改成局部基准：
+    掩膜外扩 8 px 以外、亮且低饱和的像素当“已知纸面”，对黄度做归一化盒滤
+    波（半径 64，不够再放到 192，还不够退全图中位），大图降 1/2 分辨率算。
+    """
+    a = before.astype(np.float32)
+    luma, chroma = _luma_chroma(a)
+    y = (a[..., 0] + a[..., 1]) - 2.0 * a[..., 2]
+    # 已知纸面只取亮、不艳、离深色内容 2 像素以外的像素：文字抗锯齿边虽然
+    # 亮度 >150，但比纸暗且偏彩，混进基准会把文字附近的纸面基准拉低，纸面
+    # 就被误判成“比基准黄”（实测代码行旁整片被选中）。色度上限按页面亮面
+    # 中位放宽，暖黄纸（chroma 50）也能取到已知纸面。
+    bright = luma > 170.0
+    ccap = (max(45.0, float(np.median(chroma[bright])) + 8.0)
+            if int(bright.sum()) >= 64 else 45.0)
+    known = (~_grow_mask(mask, 8) & bright & (chroma < ccap)
+             & ~_grow_mask(luma < 150.0, 2))
+    if int(known.sum()) < 64:
+        known = ~_grow_mask(mask, 8) & (luma > 150.0) & (chroma < ccap)
+    if int(known.sum()) < 64:
+        return np.full(y.shape, float(np.median(y)), dtype=np.float32)
+    step = 2 if y.size > 4_000_000 else 1
+    ys = y[::step, ::step]
+    ks = known[::step, ::step]
+    r = max(2, 64 // step)
+    bg, cnt = _box_blur_known(ys, ks, r)
+    bg = bg[..., 0]
+    cnt = cnt.reshape(bg.shape)
+    low = cnt < 8
+    if low.any():
+        bg2, cnt2 = _box_blur_known(ys, ks, r * 3)
+        bg2 = bg2[..., 0]
+        cnt2 = cnt2.reshape(bg.shape)
+        bg = np.where(low & (cnt2 >= 4), bg2, bg)
+        still = low & (cnt2 < 4)
+        if still.any():
+            bg[still] = float(np.median(ys[ks]))
+    if step > 1:
+        bg = np.repeat(np.repeat(bg, step, axis=0), step, axis=1)
+        bg = bg[:y.shape[0], :y.shape[1]]
+    return bg.astype(np.float32)
+
+
 def _residual_boxes(before: np.ndarray, after: np.ndarray,
                     mask: np.ndarray, limit: int = 8) -> list:
     """处理后还“一眼看得见”的黄斑，聚成几块、换算成归一化框。
@@ -3776,7 +3985,7 @@ def _residual_boxes(before: np.ndarray, after: np.ndarray,
         a = img.astype(np.int16)
         return (a[..., 0] + a[..., 1] - 2 * a[..., 2]).astype(np.float32)
 
-    base = float(np.median(yellow(before)[ring]))
+    base = _local_paper_yellow(before, keep)
     # 和 _left_residual_share 同一口径：深色墨迹不算黄残留，别把字本身框成残留
     luma = np.tensordot(after, _LUMA_WEIGHTS, axes=([2], [0]))
     hot = keep & (yellow(after) - base > 15.0) & (luma > 150.0)
@@ -3852,9 +4061,12 @@ def _left_residual_share(before: np.ndarray, after: np.ndarray,
 
     两个口径坑：拿掩膜全部像素当分母会被一大片弱像素（掩膜肥出来的背景）
     稀释；拿整张图的平均黄度又会被已经解干净的大片区域稀释。所以分母只留
-    “处理前就明显偏黄”的像素（相对环带 >20），跟人眼“本来能看见字”的那批
-    像素对得上：拍屏样本实测 0.75，文档样本 0.33（后者 LLC 上已经看不出）。
-    纸面基准取掩膜外 8~12 px 那圈的中位黄度，渐变纸/暖色纸不受影响。
+    “处理前就明显偏黄”的像素（相对局部纸面 >20），跟人眼“本来能看见字”的
+    那批像素对得上：拍屏样本实测 0.75，文档样本 0.33（后者 LLC 上已经看不出）。
+
+    纸面基准逐像素取局部纸色（见 _local_paper_yellow），不用全图环带中位：
+    拍屏照片左蓝右黄，环带中位会把右侧正常暖纸算成残留（41% 假残留、残留
+    框全画在自然黄底上）；局部基准下同一张图实测 7%，文档/渐变纸也不受影响。
     """
     if mask is None or not mask.any():
         return None
@@ -3865,7 +4077,7 @@ def _left_residual_share(before: np.ndarray, after: np.ndarray,
         a = img.astype(np.int16)
         return (a[..., 0] + a[..., 1] - 2 * a[..., 2]).astype(np.float32)
     y0 = yellow(before)
-    base = float(np.median(y0[ring]))
+    base = _local_paper_yellow(before, mask)
     # 深色墨迹（文字、代码、表格线）不算“黄残留”：水印压在墨迹上时按墨迹
     # 自己的反解处理（_deyellow_text / 投影里的墨迹分支），而绿色数字这类
     # 彩色字本来黄度就比纸面高（(29,85,50) 黄度 7 对纸面 -21），算进来会
@@ -3878,7 +4090,7 @@ def _left_residual_share(before: np.ndarray, after: np.ndarray,
         ink = mask & paper_px
     if not ink.any():
         return None
-    return float((yellow(after)[ink] - base > 15.0).mean())
+    return float((yellow(after)[ink] - base[ink] > 15.0).mean())
 
 
 def _tiled_rebuild(rgb):
