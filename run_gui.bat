@@ -5,9 +5,9 @@ set PYTHONIOENCODING=utf-8
 where pythonw >nul 2>&1
 if errorlevel 1 goto fallback
 
-start "" pythonw "%~dp0dedup_gui.py" %*
+start "" pythonw "%~dp0main.py" %*
 exit /b 0
 
 :fallback
-python "%~dp0dedup_gui.py" %*
+python "%~dp0main.py" %*
 if errorlevel 1 pause

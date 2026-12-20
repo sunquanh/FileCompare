@@ -106,15 +106,20 @@
 
 ## 运行
 
-需要 Python 3.10 以上，装好 numpy、Pillow。
+需要 Python 3.10 以上，装好 numpy、Pillow、PySide6。
 
-图形界面：
+图形界面（v3.0 起为 PySide6 界面，代码在 `app/` 包；旧 Tk 界面已移除，
+`dedup_gui.py` 只留一层兼容壳，`python dedup_gui.py` 打开的仍是新界面）：
 
 ```
-python dedup_gui.py
+python main.py
 ```
 
-或双击 `run_gui.bat`。
+或双击 `run_gui.bat`（等同于 `pythonw main.py`）。
+
+界面结构：`app/core`（设置、后台任务、缩略图、运行时）、`app/services`
+（扫描、整理、重命名、去水印的纯逻辑封装，不依赖 Qt）、`app/ui`（主题、
+图标、控件、页面、主窗口）。服务层可脱离界面单测。
 
 命令行：
 

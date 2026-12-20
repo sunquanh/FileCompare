@@ -3,7 +3,9 @@
 
     python -m PyInstaller dedup_gui.spec --noconfirm
 
-产物在 dist\\Dedup.exe，双击即可运行，不需要本机装 Python。
+入口是 main.py（PySide6 界面，代码在 app/ 包里）；产物在 dist\\Dedup.exe，
+双击即可运行，不需要本机装 Python。旧的 Tk 界面已移除，dedup_gui.py 只是
+指向 main.py 的兼容壳，不参与打包。
 """
 from PyInstaller.utils.hooks import collect_submodules
 
@@ -22,16 +24,19 @@ except Exception:  # pragma: no cover
 
 hiddenimports = (
     collect_submodules("PIL")
+    + collect_submodules("app")
     + ort_modules
-    + ["numpy", "onnxruntime", "tkinter", "tkinter.ttk", "sqlite3",
+    + ["numpy", "onnxruntime", "sqlite3",
+       "PySide6", "PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets",
+       "PySide6.QtSvg",
        "dedup_core", "dedup_models", "dedup_cache", "dedup_exact",
        "dedup_photos", "dedup_photo_embed", "dedup_names", "dedup_video",
        "dedup_audio", "dedup_files", "dedup_tools", "dedup_watermark",
-       "dedup_watermark_lama", "ui_kit"]
+       "dedup_watermark_lama", "dedup_watermark_template"]
 )
 
 a = Analysis(
-    ["dedup_gui.py"],
+    ["main.py"],
     pathex=[],
     binaries=ort_bins,
     # 模型不内嵌：198 MB 打进 exe 会变成每次启动都解包，改成放在 exe 同级 models\ 里

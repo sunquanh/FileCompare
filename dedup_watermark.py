@@ -1005,15 +1005,20 @@ def _stroke_density(mask: np.ndarray, min_neighbours: int = 3) -> float:
     rows = np.flatnonzero(mask.any(axis=1))
     cols = np.flatnonzero(mask.any(axis=0))
     crop = mask[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
-    pad = np.pad(crop.astype(np.uint8), 1)
     height, width = crop.shape
-    acc = np.zeros_like(crop, dtype=np.uint8)
-    for dy in range(3):
-        for dx in range(3):
-            if dy == 1 and dx == 1:
-                continue
-            acc += pad[dy:dy + height, dx:dx + width]
-    return float((acc[crop] >= min_neighbours).mean())
+    # 3×3 邻居计数用积分图：原来 8 次错位切片相加，12 MP 掩膜上每次 0.6 秒
+    # （错位视图不连续，每次都要缓冲拷贝）；积分图两次整数累加 + 四角相减
+    # 结果逐像素一致，只要 0.15 秒。crop 放在 (2,2) 起，左上留出两行两列
+    # 零边界，窗口和 = 右下 - 上 - 左 + 左上，再减掉中心自己就是 8 邻居。
+    sat = np.zeros((height + 3, width + 3), dtype=np.int32)
+    sat[2:height + 2, 2:width + 2] = crop
+    sat.cumsum(0, out=sat)
+    sat.cumsum(1, out=sat)
+    # 只对掩膜里的像素取值（几十万个），不在整张 12 MP 图上做四角相减
+    ys, xs = np.nonzero(crop)
+    total = (sat[ys + 3, xs + 3] - sat[ys, xs + 3]
+             - sat[ys + 3, xs] + sat[ys, xs])
+    return float(((total - 1) >= min_neighbours).mean())
 
 
 # 浅色水印的三道门（够亮、不饱和、绿通道不低）。检测、掩膜召回、大图
@@ -1499,7 +1504,6 @@ def _tile_paper(arr: np.ndarray, unknown: np.ndarray, tile: int = 48):
     known = ~unknown
     if int(known.sum()) < 64:
         return None
-    yel = (arr[..., 0] + arr[..., 1]) * 0.5 - arr[..., 2]
     luma, chroma = _luma_chroma(arr)
     # 纸面候选：亮、不艳、离深色内容 2 像素以外。色度上限按页面亮面中位放
     # 宽——暖黄纸本身 chroma 就有 50，写死 35 会让整页一块纸面候选都没有
@@ -1517,20 +1521,52 @@ def _tile_paper(arr: np.ndarray, unknown: np.ndarray, tile: int = 48):
     tyel = np.zeros((rows, cols), dtype=np.float32)
     good = np.zeros((rows, cols), dtype=bool)
     near = np.zeros((rows, cols), dtype=bool)
+    # 逐行把整行切成 cols×tile 的块：候选计数、贴边判定一次向量化算完，
+    # 只有候选够数的块才做中位；每块的 rgb 和黄度合成 (n,4) 只排一次序，
+    # 结果与原来逐块两次 np.median 逐位一致（12 MP 上 2.9 秒 → 2.4 秒）。
+    padded_w = cols * tile
     for ty in range(rows):
-        y0, y1 = ty * tile, min(height, (ty + 1) * tile)
-        for tx in range(cols):
-            x0, x1 = tx * tile, min(width, (tx + 1) * tile)
-            if unknown[y0:y1, x0:x1].any():
-                near[ty, tx] = True
-            sel = pale[y0:y1, x0:x1]
-            if int(sel.sum()) < 24:
-                continue
-            sub = arr[y0:y1, x0:x1][sel]
-            ys = yel[y0:y1, x0:x1][sel]
-            tiles[ty, tx] = np.median(sub, axis=0)
-            tyel[ty, tx] = float(np.median(ys))
-            good[ty, tx] = True
+        y0 = ty * tile
+        y1 = min(height, y0 + tile)
+        hh = y1 - y0
+        row_pale = np.zeros((hh, padded_w), dtype=bool)
+        row_pale[:, :width] = pale[y0:y1]
+        sel3 = row_pale.reshape(hh, cols, tile)
+        counts = sel3.sum(axis=(0, 2))
+        row_unk = np.zeros((hh, padded_w), dtype=bool)
+        row_unk[:, :width] = unknown[y0:y1]
+        near[ty] = row_unk.reshape(hh, cols, tile).any(axis=(0, 2))
+        ok = counts >= 24
+        if not ok.any():
+            continue
+        good[ty] = ok
+        a_row = np.zeros((hh, padded_w, 3), dtype=np.float32)
+        a_row[:, :width] = arr[y0:y1]
+        # (hh, cols, tile, 3) → (cols, hh*tile, 3)：每块在内存里连续
+        a_blk = a_row.reshape(hh, cols, tile, 3).transpose(1, 0, 2, 3).reshape(
+            cols, hh * tile, 3)
+        y_row = (a_row[..., 0] + a_row[..., 1]) * 0.5 - a_row[..., 2]
+        y_blk = y_row.reshape(hh, cols, tile).transpose(1, 0, 2).reshape(
+            cols, hh * tile)
+        s_blk = sel3.transpose(1, 0, 2).reshape(cols, hh * tile)
+        for tx in np.flatnonzero(ok):
+            m = s_blk[tx]
+            n = int(m.sum())
+            vals = np.empty((n, 4), dtype=np.float32)
+            vals[:, :3] = a_blk[tx][m]
+            vals[:, 3] = y_blk[tx][m]
+            # 自己按列取中位：np.median 每块要过 nan 检查 / 轴归一化 / 包装
+            # 层，4600 块光开销 0.5 秒；partition 一次排四列，偶数列取中间
+            # 两个的平均（与 np.median 同为 float32 运算，逐位一致）
+            half = n // 2
+            if n % 2:
+                vals.partition(half, axis=0)
+                med = vals[half]
+            else:
+                vals.partition((half - 1, half), axis=0)
+                med = (vals[half - 1] + vals[half]) * np.float32(0.5)
+            tiles[ty, tx] = med[:3]
+            tyel[ty, tx] = float(med[3])
     if not good.any():
         return None
     # 7x7 邻域（336px）中位：对线性光照渐变无偏，又能跨过 3 块宽（144px）的笔画
@@ -1576,8 +1612,10 @@ def _tile_paper(arr: np.ndarray, unknown: np.ndarray, tile: int = 48):
     paper = np.empty((height, width, 3), dtype=np.float32)
     for ty in range(rows):
         y0, y1 = ty * tile, min(height, (ty + 1) * tile)
-        row = np.repeat(tiles[ty][None, :, :], y1 - y0, axis=0)
-        paper[y0:y1] = np.repeat(row, tile, axis=1)[:, :width]
+        # 先把这一行块横向铺成 (width, 3) 的小条，再整块赋值给这一带的
+        # 每一行：原来每行 repeat 成 (48, 4128, 3) 再切片，12 MP 上光这一步
+        # 要 1 秒多（np.repeat 沿 axis=1 是逐元素循环）；现在只铺 50 KB
+        paper[y0:y1] = np.repeat(tiles[ty], tile, axis=0)[:width]
     return paper
 
 
@@ -1629,8 +1667,10 @@ def _tile_paper_any(arr: np.ndarray, unknown: np.ndarray, tile: int = 48):
     paper = np.empty((height, width, 3), dtype=np.float32)
     for ty in range(rows):
         y0, y1 = ty * tile, min(height, (ty + 1) * tile)
-        row = np.repeat(tiles[ty][None, :, :], y1 - y0, axis=0)
-        paper[y0:y1] = np.repeat(row, tile, axis=1)[:, :width]
+        # 先把这一行块横向铺成 (width, 3) 的小条，再整块赋值给这一带的
+        # 每一行：原来每行 repeat 成 (48, 4128, 3) 再切片，12 MP 上光这一步
+        # 要 1 秒多（np.repeat 沿 axis=1 是逐元素循环）；现在只铺 50 KB
+        paper[y0:y1] = np.repeat(tiles[ty], tile, axis=0)[:width]
     return paper
 
 
@@ -1661,7 +1701,7 @@ def _watermark_ray(arr: np.ndarray, mask: np.ndarray, paper: np.ndarray,
 
 
 def _project_light_watermark(rgb: np.ndarray, tint: str, ref=None,
-                             mask=None) -> np.ndarray:
+                             mask=None, stats=None) -> np.ndarray:
     """沿水印真实方向逐像素扣色：out = I - ((I-B̂)·d̂)·d̂。
 
     半透明水印满足 I = (1-α)B + αW，所以 I-B 一定沿着 W-B。只要方向 d 和
@@ -1745,7 +1785,12 @@ def _project_light_watermark(rgb: np.ndarray, tint: str, ref=None,
     if abs(yel_d) > 0.2:
         out_yel = (out[..., 0] + out[..., 1]) * 0.5 - out[..., 2]
         excess = out_yel - pyel - 1.0
-        close = np.abs(out - paper).max(axis=2) < 24.0
+        # “三通道离纸色都不到 24”：逐通道比较再与起来，不先拼出整张
+        # |out-paper| 再跨通道归约——那条路要分配 150 MB 临时图、跳着读
+        # 三个通道，12 MP 上一步就要 1.5 秒（现在 0.06 秒）。
+        close = np.abs(out[..., 0] - paper[..., 0]) < 24.0
+        close &= np.abs(out[..., 1] - paper[..., 1]) < 24.0
+        close &= np.abs(out[..., 2] - paper[..., 2]) < 24.0
         extra_sel = (unknown & ~ink & ~too_dark & (src_luma > 160.0)
                      & close & (excess > 0.0) & ~_grow_mask(ink, 1))
         if extra_sel.any():
@@ -1760,7 +1805,7 @@ def _project_light_watermark(rgb: np.ndarray, tint: str, ref=None,
         # 被挡在外面），量它比局部纸面黄多少，半径 3 平滑后仍 >3 级的沿同一
         # 条水印方向压回纸面黄度（封顶 16、留 0.8 级余量，不把纸扣冷）。
         base_y = _local_paper_yellow(rgb, keep) * 0.5
-        _, chroma = _luma_chroma(rgb)
+        chroma = stats[1] if stats is not None else _luma_chroma(rgb)[1]
         bright = src_luma > 185.0
         if int(bright.sum()) >= 64:
             ccap = max(35.0, float(np.median(chroma[bright])) + 8.0)
@@ -1789,8 +1834,12 @@ def _project_light_watermark(rgb: np.ndarray, tint: str, ref=None,
     ink_hit = ink & unknown
     if ink_hit.any():
         near_ink = _grow_mask(ink, 2)
-        scale = np.linalg.norm(
-            np.asarray(base, dtype=np.float32)[None, None, :] - paper, axis=2)
+        # 与纸色的距离：逐通道算，不再用 np.linalg.norm(..., axis=2) 跨通道
+        # 归约（12 MP 上那一步 0.55 秒，现在 0.04 秒）。
+        s0 = paper[..., 0] - float(base[0])
+        s1 = paper[..., 1] - float(base[1])
+        s2 = paper[..., 2] - float(base[2])
+        scale = np.sqrt(s0 * s0 + s1 * s1 + s2 * s2)
         alpha = np.where(keep & ~near_ink & unknown,
                          np.clip(raw_proj, 0.0, cap)
                          / np.maximum(scale, 8.0), 0.0)
@@ -1804,8 +1853,11 @@ def _project_light_watermark(rgb: np.ndarray, tint: str, ref=None,
             a_ink = np.where(ink_hit & (cnt > 0),
                              np.clip(a_fill, 0.0, 0.6), 0.0)
             # 色域上限：反解后任何通道不能为负 → α ≤ min_c(I_c / W_c)
-            cap_a = np.min(arr / np.maximum(wref[None, None, :], 1.0),
-                           axis=2)
+            w0 = max(float(wref[0]), 1.0)
+            w1 = max(float(wref[1]), 1.0)
+            w2 = max(float(wref[2]), 1.0)
+            cap_a = np.minimum(np.minimum(arr[..., 0] / w0, arr[..., 1] / w1),
+                               arr[..., 2] / w2)
             a_ink = np.minimum(a_ink, cap_a * 0.85)
             a_ink[a_ink < 0.03] = 0.0
             use = a_ink > 0.0
@@ -1817,30 +1869,58 @@ def _project_light_watermark(rgb: np.ndarray, tint: str, ref=None,
 
 
 def _box_blur_known(arr: np.ndarray, known: np.ndarray, radius: int):
-    """只对已知像素做归一化盒滤波（积分图实现），得到“周围背景”。"""
+    """只对已知像素做归一化盒滤波（积分图实现），得到“周围背景”。
+
+    性能要点（12 MP 上一次调用原来要 0.9~1.1 秒）：
+    - 直接乘进带边界的零缓冲区，省掉 astype / 乘 / pad 三次全图拷贝；
+    - 累加和原地做（out=自己），不再额外分配两张 150 MB 的临时图；
+    - 四角相减只分配一张结果图，其余原地加减；
+    - known 全是 True 时（局部标准差、整图平滑）窗口计数就是行列窗口长度
+      的乘积，直接算出来，省掉整整一遍积分图——这是最常走的那条路。
+    数值与旧实现逐位一致（同为 float32 累加顺序、同一套四角切片）。
+    """
     if arr.ndim == 2:
         arr = arr[..., None]
     height, width = known.shape
     pad = radius + 1
-    weighted = np.pad(arr.astype(np.float32) * known[..., None],
-                      ((pad, pad), (pad, pad), (0, 0)))
-    counts = np.pad(known.astype(np.float32), ((pad, pad), (pad, pad)))
-    sum_a = weighted.cumsum(0).cumsum(1)
-    sum_k = counts.cumsum(0).cumsum(1)
+    shape = (height + 2 * pad, width + 2 * pad)
+    weighted = np.zeros(shape + (arr.shape[2],), dtype=np.float32)
+    np.multiply(np.asarray(arr, dtype=np.float32), known[..., None],
+                out=weighted[pad:pad + height, pad:pad + width])
+    weighted.cumsum(0, out=weighted)
+    weighted.cumsum(1, out=weighted)
+    span = 2 * radius + 2
+
     # 窗口是连续的：用切片取四个角，不要用 fancy 索引（
     # total[y1][:, x1] 会先把整行块拷一遍，12 MP 上四个角就是四次全图拷贝，
     # 原实现光这一步要 8 秒）。pad = radius + 1，所以左上从 0 开始、
     # 右下从 2·radius+2 开始，四个切片直接相减即可。
-    span = 2 * radius + 2
     def rect(total):
-        return (total[span:span + height, span:span + width]
-                - total[:height, span:span + width]
-                - total[span:span + height, :width]
-                + total[:height, :width])
+        out = (total[span:span + height, span:span + width]
+               - total[:height, span:span + width])
+        out -= total[span:span + height, :width]
+        out += total[:height, :width]
+        return out
 
-    acc = rect(sum_a)
-    cnt = rect(sum_k)
-    return acc / np.maximum(cnt, 1e-6)[..., None], cnt
+    acc = rect(weighted)
+    if known.dtype == bool and known.all():
+        # 窗口实际覆盖原图行 y-r .. y+r+1（四角切片取的是累加和的闭区间
+        # 差，跨度 span=2r+2），列同理；这里按同一口径算窗口长度
+        ys = np.arange(height)
+        xs = np.arange(width)
+        row = (np.minimum(height, ys + radius + 2)
+               - np.maximum(0, ys - radius)).astype(np.float32)
+        col = (np.minimum(width, xs + radius + 2)
+               - np.maximum(0, xs - radius)).astype(np.float32)
+        cnt = row[:, None] * col[None, :]
+    else:
+        counts = np.zeros(shape, dtype=np.float32)
+        counts[pad:pad + height, pad:pad + width] = known
+        counts.cumsum(0, out=counts)
+        counts.cumsum(1, out=counts)
+        cnt = rect(counts)
+    np.divide(acc, np.maximum(cnt, 1e-6)[..., None], out=acc)
+    return acc, cnt
 
 
 def _upsample2(small: np.ndarray, shape) -> np.ndarray:
@@ -2018,16 +2098,26 @@ def _blur_f(arr2d, radius):
         return np.asarray(arr2d, dtype=np.float32)
     a = np.asarray(arr2d, dtype=np.float64)
     h, w = a.shape
-    ii = np.zeros((h + 1, w + 1), dtype=np.float64)
-    ii[1:, 1:] = np.cumsum(np.cumsum(a, axis=0), axis=1)
+    r = int(radius)
+    # 积分图直接建在四周留 r 行/列零边界的缓冲区里，窗口四角全是切片：
+    # 原来用花式索引 ii[y1+1][:, x1+1]，按行索引会先拷一张 h×w 的
+    # float64 整表，四次索引四张拷贝，九格检测 91 次调用光这一步 2 秒。
+    # 零边界与原来的边界截断（y0=clip(y-r,0,h-1)）逐像素等价，仍是同一
+    # 顺序的 float64 累加，结果逐位一致。
+    ii = np.zeros((h + 2 * r + 1, w + 2 * r + 1), dtype=np.float64)
+    ii[r + 1:r + 1 + h, r + 1:r + 1 + w] = a
+    ii.cumsum(0, out=ii)
+    ii.cumsum(1, out=ii)
+    span = 2 * r + 1
+    s = ii[span:span + h, span:span + w] - ii[:h, span:span + w]
+    s -= ii[span:span + h, :w]
+    s += ii[:h, :w]
     ys = np.arange(h)
     xs = np.arange(w)
-    y0 = np.clip(ys - radius, 0, h - 1)
-    y1 = np.clip(ys + radius, 0, h - 1)
-    x0 = np.clip(xs - radius, 0, w - 1)
-    x1 = np.clip(xs + radius, 0, w - 1)
-    s = (ii[y1 + 1][:, x1 + 1] - ii[y0][:, x1 + 1]
-         - ii[y1 + 1][:, x0] + ii[y0][:, x0])
+    y0 = np.clip(ys - r, 0, h - 1)
+    y1 = np.clip(ys + r, 0, h - 1)
+    x0 = np.clip(xs - r, 0, w - 1)
+    x1 = np.clip(xs + r, 0, w - 1)
     cnt = (y1 - y0 + 1)[:, None] * (x1 - x0 + 1)[None, :]
     return (s / cnt).astype(np.float32)
 
@@ -2037,6 +2127,11 @@ def _projections(arr, bg, ref):
 
     全投影 = (I-B)·(W-B)/|W-B|；色度投影是去掉亮度分量后再算，亮度渐变
     投出来是 0。
+
+    按通道手写点积：`(dev * w).sum(axis=2)` 的归约轴只有 3，numpy 走的是
+    逐像素内循环，1200×1600 上一对投影要 44 ms；拆成 r*w0+g*w1+b*w2 后
+    9 ms（九格检测 180 次调用省 6 秒多）。数值逐位一致：同为 float32、
+    同为从左到右相加，均值同样按 (r+g+b)/3 算。
     """
     w = np.asarray(ref, dtype=np.float32) - bg
     norm = float(np.sqrt(np.dot(w, w)))
@@ -2044,14 +2139,16 @@ def _projections(arr, bg, ref):
         shape = arr.shape[:2]
         return (np.zeros(shape, dtype=np.float32),
                 np.zeros(shape, dtype=np.float32))
-    dev = arr - bg
-    full = (dev * w).sum(axis=2) / norm
+    r = arr[..., 0] - bg[0]
+    g = arr[..., 1] - bg[1]
+    b = arr[..., 2] - bg[2]
+    full = (r * w[0] + g * w[1] + b * w[2]) / norm
     wc = w - w.mean()
     norm_c = float(np.sqrt(np.dot(wc, wc)))
     if norm_c < 1.0:
         return full, np.zeros(arr.shape[:2], dtype=np.float32)
-    dev_c = dev - dev.mean(axis=2, keepdims=True)
-    chroma = (dev_c * wc).sum(axis=2) / norm_c
+    m = (r + g + b) / np.float32(3.0)
+    chroma = ((r - m) * wc[0] + (g - m) * wc[1] + (b - m) * wc[2]) / norm_c
     return full, chroma
 
 
@@ -2183,11 +2280,19 @@ def detect_light_in_box(rgb, box, tint=None, source="box", sens=0.0,
             # 原图算：模糊会把笔画边的 α 稀释到 0.5 左右，白字轮廓就漏网了。
             local = (score > limit) & (chroma > 0.0)
             if local.any():
-                raw, _ = _projections(arr[by0:by1, bx0:bx1], bg, ref)
-                norm = float(np.sqrt(np.dot(
-                    np.asarray(ref, dtype=np.float32) - bg,
-                    np.asarray(ref, dtype=np.float32) - bg)))
-                local &= (raw / max(norm, 1.0) <= 0.75)
+                # 只对过线像素算没模糊过的全投影（α 门）：原来整框再跑一遍
+                # _projections（连色度投影一起算），九格检测多花 0.6 秒。
+                # 口径与原式逐位一致：_projections 返回的全投影已经除过一次
+                # norm，这里按原样再除 max(norm, 1) 后才和 0.75 比（norm<1 时
+                # _projections 给全零、门恒过，这里同样跳过）。
+                wref = np.asarray(ref, dtype=np.float32) - bg
+                norm = float(np.sqrt(np.dot(wref, wref)))
+                if norm >= 1.0:
+                    sub_raw = arr[by0:by1, bx0:bx1][local]
+                    raw = ((sub_raw[:, 0] - bg[0]) * wref[0]
+                           + (sub_raw[:, 1] - bg[1]) * wref[1]
+                           + (sub_raw[:, 2] - bg[2]) * wref[2]) / norm
+                    local[local] = (raw / norm <= 0.75)
             count = int(local.sum())
             dev = 0.0
             # 偏离幅度门（逐色系）：这个色系的掩膜相对背景的中位偏离太小，
@@ -3384,7 +3489,7 @@ def _detect_mask(rgb: np.ndarray, tint: str, stats=None) -> np.ndarray:
 
 
 def _self_check(before: np.ndarray, after: np.ndarray, mask: np.ndarray,
-                tint: str) -> tuple:
+                tint: str, stats=None) -> tuple:
     """像素级自检：解完回头量一遍残留，比输入还差就整张退回原像素。
 
     参考色/α 估错时反解会把纸面往水印色上推，结果是“越擦越花”——这类
@@ -3399,7 +3504,7 @@ def _self_check(before: np.ndarray, after: np.ndarray, mask: np.ndarray,
     返回 (图像, 是否通过, 一句说明)；通过时说明为空串。
     """
     keep = np.asarray(mask, dtype=bool)
-    got = _tint_residual(before, tint)
+    got = _tint_residual(before, tint, stats=stats)
     if got is None or not keep.any():
         return after, True, ""
     _score, resid_before, pale, limit, _trend = got
@@ -3521,7 +3626,9 @@ def _negligible_change(before: np.ndarray, after: np.ndarray) -> bool:
     cut_before, cut_after = before[::2, ::2], after[::2, ::2]
     diff = np.abs(np.subtract(np.asarray(cut_after), np.asarray(cut_before),
                               dtype=np.int16))
-    changed = int((diff.max(axis=2) > 2).sum())
+    # 逐通道比较再与起来，不拼 (h,w,3) 的中间数组后跨通道取 max
+    changed = int(((diff[..., 0] > 2) | (diff[..., 1] > 2)
+                   | (diff[..., 2] > 2)).sum())
     # 抽样后阈值同比例缩回去（2×2 抽样，像素数少 4 倍）
     return changed <= max(16, cut_before.shape[0] * cut_before.shape[1] // 2000)
 
@@ -3840,7 +3947,8 @@ def _clean_light_core(rgb: np.ndarray, sens: float = 0.0):
     # 沿水印自身的方向逐像素投影（见 _project_light_watermark）：固定参考色
     # 只是一个先验，拍屏页上它和真实方向差 58.7°，按先验反解会把颜色推偏；
     # 方向从这张图的笔画里量，纸色用分块中位，弱覆盖像素不会被按满 α 压暗。
-    first = _project_light_watermark(rgb, tint=tint, ref=ref, mask=mask)
+    first = _project_light_watermark(rgb, tint=tint, ref=ref, mask=mask,
+                                     stats=stats)
     first = _flatten_background(first, mask)
     # 铺纸色（原 _restore_paper）已整段删掉：拍屏样本真值 left15 0.218→0.216，
     # 等于没动，掩膜外却多改 1.2 万像素（damage 涨三成）；文档样本也没靠它
@@ -3849,7 +3957,7 @@ def _clean_light_core(rgb: np.ndarray, sens: float = 0.0):
     # 压在文字上的笔画：不反解（会把字压黑），只中和那层黄（见 _deyellow_text）
     first = _deyellow_text(first, rgb, mask, stats=stats)
     # 像素级自检：同一把尺子量输入和输出的残留，解完更差就整张退回原像素
-    first, passed, checked = _self_check(rgb, first, mask, tint)
+    first, passed, checked = _self_check(rgb, first, mask, tint, stats=stats)
     if not passed:
         return (np.array(rgb, dtype=np.uint8, copy=True),
                 LightStatus("unchanged", f"{tint}色水印检出但{checked}，已回退"))
@@ -3876,6 +3984,7 @@ def _clean_light_core(rgb: np.ndarray, sens: float = 0.0):
     if residual.any():
         residual = _grow_mask(residual, 1)
         first = _nearest4_fill(first, residual)
+        stats2 = None          # 补过像素，旧的亮度/色度作废
     if _negligible_change(rgb, first):
         return (np.array(rgb, dtype=np.uint8, copy=True),
                 LightStatus("unchanged", "未找到浅色水印"))
@@ -3884,7 +3993,11 @@ def _clean_light_core(rgb: np.ndarray, sens: float = 0.0):
     # 的亮度差还剩多少。
     ink, paper, edge0 = _ink_guard(stats[0], mask)
     if ink is not None:
-        after = _ink_contrast(_luma_chroma(first)[0], ink, paper)
+        # stats2 已经算过 first 的亮度（残影检测那一步）；first 没被补像素
+        # 换掉就直接复用，12 MP 上省一次 0.4 秒的归约
+        after = _ink_contrast(
+            stats2[0] if stats2 is not None else _luma_chroma(first)[0],
+            ink, paper)
         if _ink_soft(edge0, after):
             return (np.array(rgb, dtype=np.uint8, copy=True),
                     LightStatus("unchanged",
@@ -4125,7 +4238,12 @@ def _learn_template(paths, limit: int = 8):
 
 
 def _shift_or(mask: np.ndarray, radius: int, axis: int) -> np.ndarray:
-    """沿一个轴膨胀 radius（边界外当空，绝不跨边卷绕）。"""
+    """沿一个轴膨胀 radius（边界外当空，绝不跨边卷绕）。
+
+    试过用前缀和（整数累加 + 两次索引相减）替代逐次错位 |=：bool 数组的
+    |= 每遍只要 3 ms，前缀和反而要分配两张 50 MB 的 int32 临时表，12 MP
+    上慢 10 倍（0.3 秒 vs 0.03 秒），所以保留逐次位移。
+    """
     if radius <= 0:
         return np.asarray(mask, dtype=bool).copy()
     src = np.asarray(mask, dtype=bool)

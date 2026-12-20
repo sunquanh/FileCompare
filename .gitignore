@@ -225,6 +225,8 @@ tests/*
 !tests/test_moire.py
 !tests/test_watermark_plus.py
 !tests/test_white_mark.py
+!tests/test_app_services.py
+!tests/test_app_ui.py
 models/
 Dedup便携版/
 .tmp_wm_odbpa84d/
@@ -248,3 +250,8 @@ bench/real/*
 !bench/real/manifest.json
 !bench/real/TRUTH.md
 bench/real_baseline.json
+
+# 旧 Tk 界面的本地调试脚本、去水印默认输出目录、根目录样张（都不入库）
+.wm_gui_check/
+_去水印/
+屏幕截图*.png

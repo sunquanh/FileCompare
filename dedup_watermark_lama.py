@@ -90,6 +90,11 @@ def _session_for(path):
         return _session
 
 
+def ready() -> bool:
+    """会话是否已经加载好（给界面提示“首次加载约一分钟”用，不触发加载）。"""
+    return _session is not None
+
+
 def warmup() -> bool:
     """把会话和首次推理做掉：拿来在界面里提前预热，避免用户点"开始"后干等。"""
     path = model_path()
