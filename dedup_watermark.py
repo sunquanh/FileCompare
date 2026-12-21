@@ -3107,6 +3107,283 @@ def _white_fill(arr, box, det, method, mask_src=None):
             f"白字水印已按笔画补掉（{int(used.sum()):,} 像素{note}{tail}）")
 
 
+# ===== 照片白字/白徽标自动检测（一键抠照片路径）=====
+# 真实人像上的半透明白字/白徽标：3×3 网格会把树叶、发丝、皮肤亮斑都当成
+# 疑似水印，并集占比超过 _PHOTO_MASK_MAX 后被整体当纹理拒掉，一键抠一个
+# 像素都不动（用户反馈「这种情况去水印几乎没变化」的根因）。白字另走一条
+# 路：形态学开运算估“无水印底色” → 按白叠加反解 α → 残差/亮度增量/宽度
+# 过滤（去掉发丝、亮边这类细亮线）→ 粗块聚类 → “一行字/徽标”结构门 →
+# 行带内放宽门限重算笔画掩膜 → LaMa 按像素补。干净照片上没有同高对齐的
+# 字形结构，一簇都不会命中。
+_PHOTO_WHITE_OPEN = 6          # 开运算半径：抹掉细笔画估底色（笔画约 10px）
+_PHOTO_WHITE_AMIN = 0.18       # 检测门：半透明覆盖的下限
+_PHOTO_WHITE_AMAX = 0.60       # 检测门：上限，不透明的白（衣服、云）不动
+_PHOTO_WHITE_RESID = 8.0       # 白叠加模型的三通道绝对残差门
+_PHOTO_WHITE_LUMA = 10.0       # 比当地底色至少亮这么多
+_PHOTO_WHITE_BLOCK = 8         # 聚类粗块边长
+_PHOTO_WHITE_GROW = 6          # 聚类前膨胀半径：把相邻笔画连成一簇
+_PHOTO_WHITE_MIN_PX = 300      # 簇内笔画像素下限（更小是噪点）
+_PHOTO_WHITE_MAX = 12          # 单图最多处理几处（限制 LaMa 耗时）
+# 行带内重算掩膜：定位已确定，放宽上限/残差，把压在蓝裙亮边、头发、草地
+# 上的笔画也完整选进来（检测阶段用严格门限是为了干净照片零误检）
+_PHOTO_WHITE_BAND_AMIN = 0.12
+_PHOTO_WHITE_BAND_AMAX = 0.90
+_PHOTO_WHITE_BAND_RESID = 12.0
+_PHOTO_WHITE_BAND_LUMA = 8.0
+_PHOTO_WHITE_BAND_MARGIN = 12  # 行带外留的上下文（开运算边界用）
+_PHOTO_WHITE_MASK_GROW = 5     # 笔画掩膜外扩：盖住抗锯齿边
+
+
+def _morph_shift(arr, step, axis, op):
+    """沿 axis 对称位移 step 后与原数组做 op（边界不卷回）。"""
+    if step <= 0 or step >= arr.shape[axis]:
+        return arr
+    out = arr.copy()
+    if axis == 0:
+        out[step:] = op(out[step:], arr[:-step])
+        out[:-step] = op(out[:-step], arr[step:])
+    else:
+        out[:, step:] = op(out[:, step:], arr[:, :-step])
+        out[:, :-step] = op(out[:, :-step], arr[:, step:])
+    return out
+
+
+def _morph_run(arr, radius, axis, op):
+    """对称窗口半径 radius 的形态学（min/max），区间倍增成 O(log r) 次位移。"""
+    if radius <= 0:
+        return arr
+    out = arr
+    reach = 0
+    while reach < radius:
+        step = min(reach + 1, radius - reach)
+        out = _morph_shift(out, step, axis, op)
+        reach += step
+    return out
+
+
+def _morph_open(arr, radius):
+    """灰度开运算（先腐蚀后膨胀）：抹掉比结构元窄的亮笔画，估无水印底色。"""
+    if radius <= 0:
+        return arr
+    low = _morph_run(_morph_run(arr, radius, 0, np.minimum), radius, 1,
+                     np.minimum)
+    return _morph_run(_morph_run(low, radius, 0, np.maximum), radius, 1,
+                      np.maximum)
+
+
+def _photo_white_cand(crop, r_open, amin, amax, rmax, dlmin, er=1):
+    """裁块上按“白色半透明叠加”反解 α 并挑笔画像素，返回 (掩膜, α)。
+
+    bg 是开运算估的底色，d = 255 - bg；α 是 crop-bg 在 d 方向上的投影，
+    残差量“crop 是否真等于 bg + α·d”（三通道同一个 α 才算白覆盖，彩色
+    反光/高光不是）。er>0 时腐蚀再膨胀做宽度过滤，去掉发丝、裙边亮线
+    这类 1~2 像素宽的细亮线，只留文字笔画。
+    """
+    bg = _morph_open(crop, r_open)
+    d = 255.0 - bg
+    den = np.maximum(np.sum(d * d, axis=2), 1.0)
+    alpha = np.clip(np.sum((crop - bg) * d, axis=2) / den, 0.0, 0.98)
+    pred = bg + alpha[..., None] * d
+    resid = np.abs(crop - pred).max(axis=2)
+    luma = np.tensordot(crop, _LUMA_WEIGHTS, axes=([2], [0]))
+    luma_bg = np.tensordot(bg, _LUMA_WEIGHTS, axes=([2], [0]))
+    cand = ((alpha > amin) & (alpha < amax) & (resid < rmax)
+            & (luma - luma_bg > dlmin))
+    if er > 0:
+        core = _morph_run(_morph_run(cand, er, 0, np.minimum), er, 1,
+                          np.minimum)
+        wide = _morph_run(_morph_run(core, er, 0, np.maximum), er, 1,
+                          np.maximum)
+        cand = wide & cand
+    return cand, alpha
+
+
+def _label_grid(grid):
+    """粗网格上的 8 连通标记（BFS），返回 (labels, 连通块数)。"""
+    height, width = grid.shape
+    labels = np.zeros((height, width), np.int32)
+    cur = 0
+    ys, xs = np.nonzero(grid)
+    for sy, sx in zip(ys.tolist(), xs.tolist()):
+        if labels[sy, sx]:
+            continue
+        cur += 1
+        stack = [(sy, sx)]
+        labels[sy, sx] = cur
+        while stack:
+            y, x = stack.pop()
+            for dy in (-1, 0, 1):
+                ny = y + dy
+                if ny < 0 or ny >= height:
+                    continue
+                for dx in (-1, 0, 1):
+                    nx = x + dx
+                    if (nx < 0 or nx >= width or not grid[ny, nx]
+                            or labels[ny, nx]):
+                        continue
+                    labels[ny, nx] = cur
+                    stack.append((ny, nx))
+    return labels, cur
+
+
+def _mask_components(mask):
+    """8 连通域列表 [(面积, x0, y0, x1, y1)]（右下不含），全分辨率 BFS。"""
+    height, width = mask.shape
+    seen = np.zeros_like(mask, dtype=bool)
+    out = []
+    ys, xs = np.nonzero(mask)
+    for sy, sx in zip(ys.tolist(), xs.tolist()):
+        if seen[sy, sx]:
+            continue
+        stack = [(sy, sx)]
+        seen[sy, sx] = True
+        area = 0
+        x0 = x1 = sx
+        y0 = y1 = sy
+        while stack:
+            y, x = stack.pop()
+            area += 1
+            if x < x0:
+                x0 = x
+            if x > x1:
+                x1 = x
+            if y < y0:
+                y0 = y
+            if y > y1:
+                y1 = y
+            for dy in (-1, 0, 1):
+                ny = y + dy
+                if ny < 0 or ny >= height:
+                    continue
+                for dx in (-1, 0, 1):
+                    nx = x + dx
+                    if (nx < 0 or nx >= width or seen[ny, nx]
+                            or not mask[ny, nx]):
+                        continue
+                    seen[ny, nx] = True
+                    stack.append((ny, nx))
+        out.append((area, x0, y0, x1 + 1, y1 + 1))
+    return out
+
+
+def _photo_white_line(own, box):
+    """簇内找“一行字/徽标”结构；没有就返回 None。
+
+    半透明白字/徽标有一行字的结构：多个字形连通域同高（≥0.55×最大字高）、
+    中心水平对齐（中心 y 标准差 ≤0.25×字高）、横向跨度 ≥2×字高。头发丝、
+    衣服褶皱、树叶高光只是散乱亮线，过不了这条门。返回的坐标都是整图坐标。
+    """
+    x0, y0, x1, y1 = box
+    sub = own[y0:y1, x0:x1]
+    comps = [k for k in _mask_components(sub)
+             if k[0] >= 30 and (k[3] - k[1]) >= 4 and (k[4] - k[2]) >= 8]
+    if not comps:
+        return None
+    hmax = max(k[4] - k[2] for k in comps)
+    if hmax < 14:
+        return None
+    tall = [k for k in comps if (k[4] - k[2]) >= 0.55 * hmax]
+    if len(tall) < 2:
+        return None
+    cys = np.array([(k[2] + k[4]) / 2.0 for k in tall])
+    align = float(np.std(cys) / hmax)
+    gx0 = min(k[1] for k in tall)
+    gx1 = max(k[3] for k in tall)
+    span = (gx1 - gx0) / float(hmax)
+    if align > 0.25 or span < 2.0:
+        return None
+    gy0 = min(k[2] for k in tall)
+    gy1 = max(k[4] for k in tall)
+    pad = int(round(0.55 * hmax))
+    line = (max(x0, x0 + gx0 - pad), max(y0, y0 + gy0 - pad),
+            min(x1, x0 + gx1 + pad), min(y1, y0 + gy1 + pad))
+    return {"hmax": hmax, "gy0": y0 + gy0, "gy1": y0 + gy1, "line": line,
+            "n": len(tall), "align": round(align, 2), "span": round(span, 1)}
+
+
+def _photo_white_marks(rgb):
+    """一键抠照片路径：自动找半透明白字/白徽标，返回候选列表（按 y 排序）。
+
+    每项 {box, band, hmax, px, info}；band 是行带（纵向取字形上下界外扩
+    0.35×字高，横向用簇框，能包含徽标圆角框线和被漏检的字形右半边）。
+    没有像水印的白字时返回 []，干净照片不受影响。
+    """
+    height, width = rgb.shape[:2]
+    if height < 64 or width < 64:
+        return []
+    crop = rgb.astype(np.float32)
+    thick, _alpha = _photo_white_cand(
+        crop, _PHOTO_WHITE_OPEN, _PHOTO_WHITE_AMIN, _PHOTO_WHITE_AMAX,
+        _PHOTO_WHITE_RESID, _PHOTO_WHITE_LUMA)
+    if not thick.any():
+        return []
+    grown = _grow_mask(thick, _PHOTO_WHITE_GROW)
+    block = _PHOTO_WHITE_BLOCK
+    gh, gw = (height + block - 1) // block, (width + block - 1) // block
+    pad = np.zeros((gh * block, gw * block), dtype=bool)
+    pad[:height, :width] = grown
+    grid = pad.reshape(gh, block, gw, block).any(axis=(1, 3))
+    labels, n = _label_grid(grid)
+    if not n:
+        return []
+    lab_full = np.repeat(np.repeat(labels, block, axis=0), block, axis=1)
+    lab_full = lab_full[:height, :width]
+    marks = []
+    for k in range(1, n + 1):
+        gm = labels == k
+        ys, xs = np.nonzero(gm)
+        by0, by1 = int(ys.min()) * block, min(height, (int(ys.max()) + 1) * block)
+        bx0, bx1 = int(xs.min()) * block, min(width, (int(xs.max()) + 1) * block)
+        px = int(thick[by0:by1, bx0:bx1].sum())
+        if px < _PHOTO_WHITE_MIN_PX:
+            continue
+        own = thick & (lab_full == k)
+        info = _photo_white_line(own, (bx0, by0, bx1, by1))
+        if info is None:
+            continue
+        py = int(round(0.35 * info["hmax"]))
+        band = (bx0, max(by0, info["gy0"] - py),
+                bx1, min(by1, info["gy1"] + py))
+        marks.append({"box": (bx0, by0, bx1, by1), "band": band,
+                      "hmax": info["hmax"], "px": px, "info": info})
+    marks.sort(key=lambda m: m["band"][1])
+    return marks[:_PHOTO_WHITE_MAX]
+
+
+def _photo_white_mask(rgb, mark):
+    """在行带内放宽门限重算白字笔画掩膜，外扩后返回整图 bool 掩膜。"""
+    height, width = rgb.shape[:2]
+    x0, y0, x1, y1 = mark["band"]
+    margin = _PHOTO_WHITE_BAND_MARGIN
+    rx0, ry0 = max(0, x0 - margin), max(0, y0 - margin)
+    rx1, ry1 = min(width, x1 + margin), min(height, y1 + margin)
+    crop = rgb[ry0:ry1, rx0:rx1].astype(np.float32)
+    core, _alpha = _photo_white_cand(
+        crop, _PHOTO_WHITE_OPEN, _PHOTO_WHITE_BAND_AMIN,
+        _PHOTO_WHITE_BAND_AMAX, _PHOTO_WHITE_BAND_RESID,
+        _PHOTO_WHITE_BAND_LUMA)
+    core = core[y0 - ry0:y1 - ry0, x0 - rx0:x1 - rx0]
+    if not core.any():
+        return None
+    full = np.zeros((height, width), dtype=bool)
+    full[y0:y1, x0:x1] = core
+    mask = _grow_mask(full, _PHOTO_WHITE_MASK_GROW)
+    # 平坦处（皮肤、天空）笔画边缘对比度最低，多让出几像素，模型才没有
+    # 亮边可接（和框选白字路径同一口径：平坦 11、有纹理 5）
+    luma = np.tensordot(crop, _LUMA_WEIGHTS, axes=([2], [0]))
+    flat = (_local_std(luma, 6)[y0 - ry0:y1 - ry0, x0 - rx0:x1 - rx0]
+            < _WHITE_FLAT_STD)
+    flat_core = core & flat
+    if flat_core.any():
+        extra = np.zeros((height, width), dtype=bool)
+        extra[y0:y1, x0:x1] = flat_core
+        lim = np.zeros((height, width), dtype=bool)
+        lim[max(0, y0 - margin):min(height, y1 + margin),
+            max(0, x0 - margin):min(width, x1 + margin)] = True
+        mask |= _grow_mask(extra, _WHITE_FLAT_GROW) & lim
+    return mask
+
+
 def reconstruct_light(arr, box, det=None, method="auto", allow_inpaint=True,
                       source="box", sens=0.0, orig=None):
     """重建决策：检测和重建之间唯一的分叉点。
@@ -3829,6 +4106,43 @@ def _clean_light_core(rgb: np.ndarray, sens: float = 0.0):
     # 反解、占比/自检/残影护栏都在那条路上。
     if looks_like_photo(rgb) and not _paper_page(rgb):
         out = np.array(rgb, dtype=np.uint8, copy=True)
+        # 先试半透明白字/白徽标：真实人像上网格会把树叶、发丝、皮肤亮斑都
+        # 当疑似水印，并集占比超限后整张当纹理拒掉，白字一个像素都不动。
+        # 白字有自己的结构门（一行字/徽标）和行带笔画掩膜，干净照片零命中。
+        marks = _photo_white_marks(rgb)
+        if marks:
+            masks = []
+            for mark in marks:
+                mask = _photo_white_mask(rgb, mark)
+                if mask is not None and int(mask.sum()) >= _WHITE_STROKE_MIN:
+                    masks.append(mask)
+            if masks:
+                filled = out
+                done = 0
+                notes = []
+                for mask in masks:
+                    got, why = _inpaint_white_marks(filled, mask, "auto")
+                    if got is None:
+                        need = {"model": _WHITE_MODEL_HINT}.get(why, "补图失败")
+                        notes.append(f"白字/徽标水印要按笔画补图，{need}，"
+                                     "未改动；请用「更多选项 → 整块补图」")
+                        break
+                    filled = got
+                    done += 1
+                if done:
+                    out = filled
+                    left = _photo_white_marks(out)
+                    if left:
+                        extra = f"；{'；'.join(notes)}" if notes else ""
+                        return out, LightStatus(
+                            "partial",
+                            f"白字/徽标水印补掉 {done} 处，仍有 {len(left)} 处"
+                            f"残留，可用残留框再试，或用「更多选项 → 整块补图」"
+                            f"{extra}")
+                    return out, LightStatus(
+                        "clean", f"白字/徽标水印已按笔画补掉（{done} 处）")
+                if notes:
+                    return out, LightStatus("partial", "；".join(notes))
         dets = _grid_light_boxes(rgb, sens=sens)
         if not dets:
             return out, LightStatus("unchanged", "未找到浅色水印")

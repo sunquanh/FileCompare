@@ -395,5 +395,58 @@ class TestWhiteStatusHonesty(unittest.TestCase):
         self.assertIn("整块补图", result["results"][0][2])
 
 
+class TestPhotoWhiteAuto(unittest.TestCase):
+    """一键抠照片路径：半透明白字压在有纹理的照片上也要自动认出来。
+
+    旧路径在真实人像上把树叶/发丝/皮肤亮斑都当疑似水印，并集占比超限后
+    整张当纹理拒掉，白字一个像素都不动。这里钉住新路径的三件事：干净
+    照片零命中、压了白字的照片能定位并整行带盖住笔画、没模型时如实报
+    partial 且不改像素。
+    """
+
+    def setUp(self):
+        self.clean = _grass()
+        self.stamped, _box, self.truth = _stamp(
+            self.clean, 0.3, text="WATERMARK", pos=(60, 300), size=48)
+
+    def test_clean_photo_has_no_white_marks(self):
+        self.assertEqual(W._photo_white_marks(self.clean), [])
+        with mock.patch.object(W, "_inpaint_white_marks") as fill, \
+                mock.patch.object(W, "_grid_light_boxes", return_value=[]):
+            out, status = W._clean_light_core(self.clean)
+        self.assertEqual(status.status, "unchanged", status.detail)
+        self.assertTrue(np.array_equal(out, self.clean))
+        fill.assert_not_called()
+
+    def test_white_text_photo_auto_clean(self):
+        marks = W._photo_white_marks(self.stamped)
+        self.assertEqual(len(marks), 1)
+        mask = W._photo_white_mask(self.stamped, marks[0])
+        self.assertGreaterEqual(
+            float((self.truth & mask).sum()) / float(self.truth.sum()), 0.9,
+            "行带掩膜要盖住绝大部分真字笔画")
+
+        def fake_inpaint(arr, m, method="auto"):
+            out = arr.copy()
+            out[m] = self.clean[m]
+            return out, ""
+
+        with mock.patch.object(W, "_inpaint_white_marks",
+                               side_effect=fake_inpaint) as fill:
+            out, status = W._clean_light_core(self.stamped)
+        self.assertEqual(status.status, "clean", status.detail)
+        self.assertIn("白字/徽标", status.detail)
+        self.assertEqual(fill.call_count, 1)
+        self.assertFalse(np.array_equal(out, self.stamped))
+
+    def test_no_model_reports_partial_and_keeps_pixels(self):
+        with mock.patch.object(W, "_inpaint_white_marks",
+                               return_value=(None, "model")):
+            out, status = W._clean_light_core(self.stamped)
+        self.assertEqual(status.status, "partial", status.detail)
+        self.assertIn("没装 LaMa", status.detail)
+        self.assertTrue(np.array_equal(out, self.stamped))
+
+
 if __name__ == "__main__":
     unittest.main()

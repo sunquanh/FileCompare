@@ -30,7 +30,7 @@
 | `real_screen_ide` | screen（平铺斜带） | `manual-band` | 手量斜带 ∪ 偏黄量，不含 `detect_tint` 或掩膜的任何输出；旧检测初稿另存 `mask_detect_draft.png` |
 | `real_doc_xlsx` | doc | `manual-mask`（缺省） | 检测初稿 + 人工补漏/删多余 |
 | `clean_photo_01..03` | photo（无水印） | `empty` | 空掩膜，只用于探测假阳性（`fp` 必须为 0） |
-| `real_photo_white` | photo（半透明白字） | `empty` | 真实人像白字框选冒烟：本地用户素材，无干净对照/人工真值，mask 留空；只看框选状态、LaMa tile 数与改动范围 |
+| `real_photo_white` | photo（半透明白字） | `empty` | 真实人像白字：本地用户素材，无干净对照/人工真值，mask 留空。第 37 批起一键抠会自动认出 3 处白字/徽标并整行带补掉（此前被网格当纹理拒掉、零改动），`damage` 那列记的是改动占比不是误伤；框选冒烟行仍看框选状态与 LaMa tile 数 |
 
 `real_screen_ide` 会多跑一行 `real_screen_ide:box`：走“用户拖框”那条路
 （`detect_light_in_box` → `reconstruct_light`），框取真值外接框外廓 24px 来
