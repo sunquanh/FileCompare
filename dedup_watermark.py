@@ -1505,13 +1505,21 @@ def _tile_paper(arr: np.ndarray, unknown: np.ndarray, tile: int = 48):
     if int(known.sum()) < 64:
         return None
     luma, chroma = _luma_chroma(arr)
-    # 纸面候选：亮、不艳、离深色内容 2 像素以外。色度上限按页面亮面中位放
+    # 纸面候选：亮、不艳、离深色内容 2 像素以外。色度上限按页面亮面分布放
     # 宽——暖黄纸本身 chroma 就有 50，写死 35 会让整页一块纸面候选都没有
     # （doc_slate_band 的框选整片带因此退化成普通反解，err 0.03→0.09）；只挡
     # 比纸更艳的彩色内容（蓝色关键字、绿色数字）。
+    # 上限取亮面色度的 95 分位再留 8 级、且不低于 48：拍屏蓝灰底代码页上
+    # 干净纸面 chroma 实测 45~46（顶角偏蓝处），按“中位 + 8”（≈34）会被
+    # 整片挡在候选之外，块里只剩水印笔画和抗锯齿边（它们 chroma 只有 20~30，
+    # 反而过线），纸色 B 被拉低 6~8 级 → 投影扣到偏暖的纸色就停手，顶角
+    # “0110”淡黄笔画留下一层 5~8 级的黄影（实测掩膜内残黄 >5 的像素占比
+    # 28.6% → 5.0%）。彩色内容 chroma 普遍 60 以上、且深色字边 2 像素内
+    # 已被排除，48 这条线挡得住。
     bright = known & (luma > 170.0)
     if int(bright.sum()) >= 64:
-        ccap = max(35.0, float(np.median(chroma[bright])) + 8.0)
+        cb = chroma[bright]
+        ccap = max(48.0, float(np.percentile(cb, 95.0)) + 8.0)
         pale = bright & (chroma < ccap) & ~_grow_mask(luma < 150.0, 2)
     else:
         pale = np.zeros_like(known)

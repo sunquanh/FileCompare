@@ -565,6 +565,36 @@ class TestPhotoMaskShareGuard(unittest.TestCase):
         self.assertNotIn("纹理", status.detail)
 
 
+class TestTilePaperBlueCast(unittest.TestCase):
+    """纸色候选的色度上限不能把纸自己的蓝灰偏色挡在门外。
+
+    拍屏代码页左半是蓝灰底（chroma 46），右半是中性纸（占多数）；水印压在
+    蓝灰区。按“全图亮面色度中位 + 8”（≈34）取上限时，干净蓝灰纸被整片挡
+    掉，块里只剩水印笔画和抗锯齿边（chroma 只有 20 上下）——纸色 B 被拉低
+    近 10 级，投影扣到偏暖的纸色就停手，顶角淡黄笔画留下一层黄影。上限改
+    成亮面色度 95 分位再留 8 级、且不低于 48 后，干净蓝灰纸能进候选。
+    """
+
+    def test_blue_cast_paper_stays_in_candidates(self):
+        height, width = 192, 384
+        arr = np.zeros((height, width, 3), dtype=np.uint8)
+        arr[:, 192:] = (230, 232, 236)          # 中性纸占多数，压低全图中位
+        arr[:, :192] = (188, 208, 234)          # 蓝灰底纸面，chroma 46
+        arr[14:178, 14:178] = (202, 212, 222)   # 2px 水印抗锯齿/漏检边
+        arr[16:176, 16:176] = (206, 216, 214)   # 水印笔画（在掩膜内）
+        unknown = np.zeros((height, width), dtype=bool)
+        unknown[16:176, 16:176] = True
+        paper = W._tile_paper(arr.astype(np.float32), unknown)
+        self.assertIsNotNone(paper)
+        # 蓝灰区的纸色要回到真实纸面（旧口径 B 只有 224 左右，差 10 级）
+        got = paper[96, 96]
+        self.assertLessEqual(abs(float(got[2]) - 234.0), 3.0,
+                             f"蓝灰纸色 B 估计偏了：{got}")
+        # 中性区不能被带偏
+        self.assertLessEqual(
+            float(np.abs(paper[96, 300] - np.array([230, 232, 236])).max()), 2.0)
+
+
 class TestLabelTool(unittest.TestCase):
     """真值样本库脚手架：导出初稿 → 校验 → 叠加预览，bench 能直接吃。"""
 
