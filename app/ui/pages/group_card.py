@@ -217,7 +217,7 @@ class TileArea(QWidget):
             fm_name = QFontMetrics(name_font)
             fm_small = QFontMetrics(small_font)
             painter.setFont(name_font)
-            painter.setPen(QColor(p["red"] if selected else p["text"]))
+            painter.setPen(QColor(p["text"]))
             painter.drawText(
                 QRectF(x, y + THUMB_H + 7, TILE_W - 2, 18),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,

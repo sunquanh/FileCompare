@@ -1,159 +1,252 @@
-"""照片去水印页：选一张照片，一键去水印；可拖框只处理局部，更多选项里调档位。"""
+"""照片去水印页：大预览 + 侧栏检查器。
+
+交互要点：
+- 照片可以直接拖到预览区，也可以点空态或「更换照片」选择；
+- 在预览图上拖框＝只处理框里，框会以编号标签列在侧栏，可单独删除；
+- 处理完成后预览区直接变成可拖动的「原图 / 结果」滑动对比；
+- 处理中有遮罩、转圈、已用时间和取消按钮，不打断当前操作。
+"""
 from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 
 import dedup_models as models
 from PIL import Image, ImageOps
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import (QFileDialog, QGridLayout, QHBoxLayout, QLineEdit,
-                               QVBoxLayout, QWidget)
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtWidgets import (QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+                               QLineEdit, QScrollArea, QVBoxLayout, QWidget)
 
 from ...core.thumbnails import pil_to_qimage
 from ...services import watermark as wm_svc
-from .. import theme
-from ..widgets import (Button, Card, IconBubble, PathCard, Segmented,
-                       ToggleSwitch, make_divider, make_label, section_header)
-from .base import Page, ScrollBody, make_header
+from .. import icons, theme
+from ..imageview import SplitPane
+from ..widgets import (Button, Card, ElidedLabel, IconButton, IconLabel,
+                       Segmented, ToggleSwitch, make_divider, make_label,
+                       section_header)
+from .base import Page, make_header
 from .light_preview import LightPreviewDialog
 
+_PHOTO_EXT = {str(e).lower() for e in models.PHOTO_EXT}
 
-class _PreviewCanvas(QWidget):
-    """预览图 + 区域框：在图上拖框加区域，右键框可删。"""
 
-    def __init__(self, page, parent=None):
-        super().__init__(parent)
+class _PreviewCanvas(SplitPane):
+    """预览画布：空态拖放区 + 滑动对比 + 框选 + 处理中遮罩。"""
+
+    dropped = Signal(str)
+    browse_requested = Signal()
+
+    def __init__(self, page):
+        super().__init__(placeholder="", zoom_enabled=False, pan_enabled=False,
+                         editable_boxes=True, box_provider=lambda: page.boxes,
+                         box_labels=True)
         self.page = page
-        self._image: QImage | None = None
-        self._placeholder = "选一张照片，自动预览"
-        self._thumb_rect: tuple | None = None
-        self._drag_start: QPointF | None = None
-        self._drag_cur: QPointF | None = None
-        self.setMinimumHeight(260)
-        self.setMouseTracking(True)
+        self.setAcceptDrops(True)
+        self.setMinimumHeight(340)
+        self._busy = False
+        self._busy_label = "处理中…"
+        self._spin = 0
+        self._started_at = 0.0
+        self._drag_over = False
+        self._timer = QTimer(self)
+        self._timer.setInterval(40)
+        self._timer.timeout.connect(self._tick)
+        self.cancel_btn = Button("取消", "secondary", icon="stop", height=32,
+                                 icon_size=14, command=page.cancel_run)
+        self.cancel_btn.setParent(self)
+        self.cancel_btn.hide()
+        self.box_added.connect(page.add_box)
+        self.box_removed.connect(page.remove_box)
 
-    def set_image(self, image: QImage | None, placeholder: str = "") -> None:
-        self._image = image
-        if placeholder:
-            self._placeholder = placeholder
+    # ------------------------------------------------------------ 处理中遮罩
+    def set_busy(self, busy: bool, label: str = "处理中…") -> None:
+        self._busy = bool(busy)
+        self._busy_label = label or "处理中…"
+        if busy:
+            self._started_at = time.monotonic()
+            self._spin = 0
+            self._timer.start()
+            self.cancel_btn.setText("取消")
+            self.cancel_btn.setEnabled(True)
+        else:
+            self._timer.stop()
+        self.cancel_btn.setVisible(bool(busy))
+        self._place_busy()
         self.update()
 
-    def _canvas_to_box(self, x0, y0, x1, y1):
-        if not self._thumb_rect:
-            return None
-        left, top, width, height = self._thumb_rect
-        if width <= 0 or height <= 0:
-            return None
+    def set_cancelling(self) -> None:
+        self.cancel_btn.setText("正在取消…")
+        self.cancel_btn.setEnabled(False)
 
-        def clamp(v):
-            return min(max(v, 0.0), 1.0)
+    def _tick(self) -> None:
+        self._spin = (self._spin + 14) % 360
+        self.update()
 
-        ax = clamp((x0 - left) / float(width))
-        bx = clamp((x1 - left) / float(width))
-        ay = clamp((y0 - top) / float(height))
-        by = clamp((y1 - top) / float(height))
-        return (min(ax, bx), min(ay, by), max(ax, bx), max(ay, by))
+    def _place_busy(self) -> None:
+        if not hasattr(self, "cancel_btn"):
+            return
+        w = self.cancel_btn.sizeHint().width()
+        self.cancel_btn.setFixedWidth(max(96, w))
+        self.cancel_btn.move(int((self.width() - self.cancel_btn.width()) / 2),
+                             int(self.height() / 2 + 52))
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        self._place_busy()
+
+    # ------------------------------------------------------------ 拖放
+    @staticmethod
+    def _local_image(mime) -> str:
+        if mime is None or not mime.hasUrls():
+            return ""
+        for url in mime.urls():
+            if not url.isLocalFile():
+                continue
+            path = Path(url.toLocalFile())
+            if path.is_file() and path.suffix.lower() in _PHOTO_EXT:
+                return os.path.normpath(str(path))
+        return ""
+
+    def dragEnterEvent(self, event):  # noqa: N802
+        if self._busy:
+            event.ignore()
+            return
+        if self._local_image(event.mimeData()):
+            event.acceptProposedAction()
+            self._drag_over = True
+            self.update()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):  # noqa: N802
+        self._drag_over = False
+        self.update()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):  # noqa: N802
+        path = self._local_image(event.mimeData())
+        self._drag_over = False
+        self.update()
+        if not path or self._busy:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self.dropped.emit(path)
+
+    # ------------------------------------------------------------ 绘制
+    def paint_empty(self, painter: QPainter) -> None:
+        p = theme.palette()
+        w, h = self.width(), self.height()
+        rect = QRectF(8, 8, max(10, w - 16), max(10, h - 16))
+        if self._drag_over:
+            pen = QPen(QColor(p["accent"]), 1.8, Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(QColor(p["accent_soft"]))
+        else:
+            pen = QPen(QColor(p["border_strong"]), 1.4, Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(QColor(p["card_inset"]))
+        painter.drawRoundedRect(rect, 12, 12)
+
+        cx, cy = w / 2, h / 2
+        bubble = 58.0
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(p["accent_dim"]))
+        painter.drawRoundedRect(QRectF(cx - bubble / 2, cy - 54, bubble, bubble),
+                                17, 17)
+        dpr = round(max(1.0, float(self.devicePixelRatioF() or 1.0)), 1)
+        pix = icons.icon_pixmap("image", p["accent"], 27, dpr)
+        painter.drawPixmap(int(round(cx - 13.5)), int(round(cy - 40.5)), pix)
+
+        font = QFont(self.font())
+        font.setPixelSize(15)
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+        painter.setPen(QColor(p["text"]))
+        painter.drawText(QRectF(16, cy + 16, w - 32, 24),
+                         Qt.AlignmentFlag.AlignCenter,
+                         "松开鼠标开始处理" if self._drag_over else "把照片拖到这里")
+        font.setPixelSize(12)
+        font.setWeight(QFont.Weight.Normal)
+        painter.setFont(font)
+        painter.setPen(QColor(p["muted"]))
+        painter.drawText(QRectF(16, cy + 42, w - 32, 20),
+                         Qt.AlignmentFlag.AlignCenter,
+                         "或点击选择照片 · 支持 JPG / PNG / WebP / BMP / TIFF")
 
     def paintEvent(self, event):  # noqa: N802
+        has_image = self._before is not None and not self._before.isNull()
+        if not has_image:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.fillRect(self.rect(), QColor(theme.palette()["card_inset"]))
+            self.paint_empty(painter)
+            painter.end()
+            return
+        super().paintEvent(event)
+        if self._busy:
+            self._paint_busy()
+
+    def _paint_busy(self) -> None:
         p = theme.palette()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        w, h = max(self.width(), 1), max(self.height(), 1)
+        overlay = QColor(p["card"])
+        overlay.setAlpha(224)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(p["card_inset"]))
-        painter.drawRoundedRect(QRectF(0, 0, w, h), 10, 10)
-        img = self._image
-        if img is None or img.isNull():
-            self._thumb_rect = None
-            painter.setPen(QColor(p["muted"]))
-            painter.drawText(QRectF(16, 0, w - 32, h),
-                             Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
-                             self._placeholder)
-            painter.end()
-            return
-        iw, ih = img.width(), img.height()
-        scale = min((w - 8) / iw, (h - 8) / ih)
-        tw, th = max(1, int(iw * scale)), max(1, int(ih * scale))
-        left, top = (w - tw) // 2, (h - th) // 2
-        self._thumb_rect = (left, top, tw, th)
-        clip = QPainterPath()
-        clip.addRoundedRect(QRectF(left, top, tw, th), 8, 8)
-        painter.save()
-        painter.setClipPath(clip)
-        painter.drawImage(QRectF(left, top, tw, th), img)
-        painter.restore()
-
-        def draw_box(box, color: str, width_px: float, fill_alpha: int = 0):
-            rect = QRectF(left + box[0] * tw, top + box[1] * th,
-                          (box[2] - box[0]) * tw, (box[3] - box[1]) * th)
-            if fill_alpha:
-                c = QColor(color)
-                c.setAlpha(fill_alpha)
-                painter.setBrush(c)
-            else:
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(color), width_px))
-            painter.drawRect(rect)
-
-        for box in self.page.boxes:
-            draw_box(box, "#EB484D", 2, 28)
-        if self._drag_start is not None and self._drag_cur is not None:
-            box = self._canvas_to_box(self._drag_start.x(), self._drag_start.y(),
-                                      self._drag_cur.x(), self._drag_cur.y())
-            if box:
-                draw_box(box, "#F5B544", 1.5, 20)
+        painter.setBrush(overlay)
+        painter.drawRoundedRect(QRectF(self.rect()), 12, 12)
+        cx, cy = self.width() / 2, self.height() / 2 - 14
+        r = 17.0
+        painter.setPen(QPen(QColor(p["track_off"]), 3.2, Qt.PenStyle.SolidLine,
+                            Qt.PenCapStyle.RoundCap))
+        painter.drawEllipse(QPointF(cx, cy), r, r)
+        painter.setPen(QPen(QColor(p["accent"]), 3.2, Qt.PenStyle.SolidLine,
+                            Qt.PenCapStyle.RoundCap))
+        painter.drawArc(QRectF(cx - r, cy - r, r * 2, r * 2),
+                        int(-self._spin * 16), 110 * 16)
+        font = QFont(self.font())
+        font.setPixelSize(13)
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+        painter.setPen(QColor(p["text"]))
+        painter.drawText(QRectF(0, cy + 24, self.width(), 22),
+                         Qt.AlignmentFlag.AlignCenter, self._busy_label)
+        elapsed = max(0.0, time.monotonic() - self._started_at)
+        font.setPixelSize(12)
+        font.setWeight(QFont.Weight.Normal)
+        painter.setFont(font)
+        painter.setPen(QColor(p["muted"]))
+        sub = f"已用 {elapsed:.0f} 秒 · 可点下方取消" if elapsed >= 1 else "请稍候"
+        painter.drawText(QRectF(0, cy + 46, self.width(), 20),
+                         Qt.AlignmentFlag.AlignCenter, sub)
         painter.end()
 
     # ------------------------------------------------------------ 鼠标
     def mousePressEvent(self, event):  # noqa: N802
-        pos = event.position()
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_start = pos
-            self._drag_cur = pos
-            self.update()
-        elif event.button() == Qt.MouseButton.RightButton:
-            self._remove_at(pos)
+        if self._busy:
+            return
+        if self._before is None or self._before.isNull():
+            if event.button() == Qt.MouseButton.LeftButton:
+                self.browse_requested.emit()
+            return
         super().mousePressEvent(event)
 
-    def _remove_at(self, pos: QPointF) -> None:
-        if not self._thumb_rect:
+    def mouseReleaseEvent(self, event):  # noqa: N802
+        if self._before is None or self._before.isNull() or self._busy:
             return
-        left, top, tw, th = self._thumb_rect
-        for i in range(len(self.page.boxes) - 1, -1, -1):
-            b = self.page.boxes[i]
-            rect = QRectF(left + b[0] * tw, top + b[1] * th,
-                          (b[2] - b[0]) * tw, (b[3] - b[1]) * th)
-            if rect.contains(pos):
-                self.page.remove_box(i)
-                return
+        super().mouseReleaseEvent(event)
 
     def mouseMoveEvent(self, event):  # noqa: N802
-        if self._drag_start is not None:
-            self._drag_cur = event.position()
-            self.update()
-        elif self._thumb_rect:
-            left, top, tw, th = self._thumb_rect
-            inside = (left <= event.position().x() <= left + tw
-                      and top <= event.position().y() <= top + th)
-            self.setCursor(Qt.CursorShape.CrossCursor if inside
-                           else Qt.CursorShape.ArrowCursor)
+        if self._before is None or self._before.isNull():
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            return
+        if self._busy:
+            return
         super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event):  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton and self._drag_start is not None:
-            start = self._drag_start
-            end = event.position()
-            self._drag_start = None
-            self._drag_cur = None
-            box = self._canvas_to_box(start.x(), start.y(), end.x(), end.y())
-            if box and (box[2] - box[0]) * (box[3] - box[1]) > 0.0004:
-                self.page.add_box(box)
-            self.update()
-        super().mouseReleaseEvent(event)
 
 
 class WatermarkPage(Page):
@@ -170,6 +263,8 @@ class WatermarkPage(Page):
         self._preview_img = None
         self._photos_cache = None
         self._preview_path = None
+        self._after_path: Path | None = None
+        self._where = ""
         saved = self.settings.get("wm_boxes") or []
         self.boxes: list[tuple] = []
         for b in saved:
@@ -183,7 +278,7 @@ class WatermarkPage(Page):
         self._last_mode = ""
         self._last_out = (None, True)
         self._fallback_pending = False
-        self._status_body = "选一张照片，自动预览"
+        self._status_body = "拖入照片开始"
         self._preview_dlg = None
         self._build()
         self._update_box_hint()
@@ -195,60 +290,155 @@ class WatermarkPage(Page):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        self.scroll = ScrollBody(self, margins=(32, 24, 32, 20), spacing=14)
-        outer.addWidget(self.scroll, 1)
-        body = self.scroll.body
+        body = QWidget()
+        outer.addWidget(body, 1)
+        root = QVBoxLayout(body)
+        root.setContentsMargins(32, 24, 32, 20)
+        root.setSpacing(16)
 
         self.btn_run = Button("一键去水印", "primary", icon="sparkles",
-                              height=38, icon_size=16, command=self.start_once)
-        body.addWidget(make_header(
+                              height=42, icon_size=17, command=self.start_once)
+        root.addWidget(make_header(
             "照片去水印",
-            "选一张照片，点「一键去水印」：自己找、自己解；"
-            "解不净会把残留框好，再点一次。",
+            "拖入照片，一键处理；左右拖动中线查看对比。",
             right=self.btn_run))
 
-        self.path_card = PathCard(
-            "要处理的照片", "选一张照片，结果存在它旁边",
-            button_text="选择照片", icon="image",
-            placeholder="选择或粘贴一张照片的完整路径")
-        self.path_card.set_text(st.get("wm_photo", ""))
-        self.path_card.submitted.connect(self.refresh_preview)
-        self.path_card.browse_clicked.connect(self._browse)
-        body.addWidget(self.path_card)
+        row = QHBoxLayout()
+        row.setSpacing(16)
+        root.addLayout(row, 1)
 
-        body_row = QHBoxLayout()
-        body_row.setSpacing(16)
-        body.addLayout(body_row)
+        # ---- 左：预览（主舞台）
+        prev_card = Card(padding=14)
+        row.addWidget(prev_card, 1)
+        p = prev_card.body
+        p.setSpacing(0)
 
-        # ---- 左：怎么用 + 更多选项
-        card = Card(padding=18)
-        d = card.body
-        d.setSpacing(0)
-        d.addWidget(section_header("怎么用", "image"))
-        d.addSpacing(10)
-        d.addWidget(make_label(
-            "1. 选照片，点右上「一键去水印」\n"
-            "2. 解不净会自动把残留框好，再点一次\n"
-            "3. 只想处理某一块就拖个框：有框只动框里，\n"
-            "   框里什么都没找到时自动退回整张找", "muted", wrap=True))
-        d.addSpacing(8)
-        self.box_hint = make_label("", "muted", wrap=True)
-        d.addWidget(self.box_hint)
-        d.addSpacing(10)
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        bar.setContentsMargins(2, 0, 2, 0)
+        bar.addWidget(IconLabel("image", "muted", 15))
+        self.file_name = ElidedLabel("未选择照片", "fileName")
+        bar.addWidget(self.file_name, 1)
+        self.file_meta = make_label("", "muted")
+        bar.addWidget(self.file_meta)
+        self.seg_view = Segmented(
+            [("split", "对比"), ("before", "原图"), ("after", "结果")],
+            value="split", compact=True, command=self._view_changed)
+        self.seg_view.setVisible(False)
+        bar.addSpacing(4)
+        bar.addWidget(self.seg_view)
+        self.btn_change = Button("更换照片", "ghost", icon="folder-open",
+                                 height=30, icon_size=14, command=self._browse)
+        bar.addWidget(self.btn_change)
+        p.addLayout(bar)
+        p.addSpacing(10)
+
+        self.canvas = _PreviewCanvas(self)
+        self.canvas.dropped.connect(self.set_photo)
+        self.canvas.browse_requested.connect(self._browse)
+        p.addWidget(self.canvas, 1)
+        p.addSpacing(10)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        self.status = ElidedLabel("", "muted")
+        foot.addWidget(self.status, 1)
+        self.btn_open_out = Button("打开所在文件夹", "secondary", icon="folder-open",
+                                   height=32, icon_size=14, command=self._open_output)
+        self.btn_open_out.setVisible(False)
+        foot.addWidget(self.btn_open_out)
+        self.btn_compare = Button("大图对比", "soft", icon="compare",
+                                  height=32, icon_size=14,
+                                  command=self._open_preview_dialog)
+        self.btn_compare.setVisible(False)
+        foot.addWidget(self.btn_compare)
+        p.addLayout(foot)
+
+        # ---- 右：检查器侧栏
+        side_wrap = QScrollArea()
+        side_wrap.setFixedWidth(308)
+        side_wrap.setWidgetResizable(True)
+        side_wrap.setFrameShape(QFrame.Shape.NoFrame)
+        side_wrap.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        side_wrap.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        side_card = Card(padding=16)
+        s = side_card.body
+        s.setSpacing(0)
+        side_wrap.setWidget(side_card)
+        row.addWidget(side_wrap)
+
+        # 照片路径
+        s.addWidget(section_header("照片", "image"))
+        s.addSpacing(8)
+        self.path_edit = QLineEdit()
+        self.path_edit.setPlaceholderText("粘贴照片路径，回车加载")
+        self.path_edit.setMinimumHeight(34)
+        self.path_edit.setText(st.get("wm_photo", ""))
+        self.path_edit.returnPressed.connect(self._on_path_entered)
+        s.addWidget(self.path_edit)
+        s.addSpacing(14)
+        s.addWidget(make_divider())
+        s.addSpacing(14)
+
+        # 输出
+        s.addWidget(section_header("输出", "save"))
+        s.addSpacing(4)
+        s.addWidget(self._switch_row(
+            "存到「_去水印」子文件夹", "关闭后存在原图旁边，不覆盖原图",
+            bool(st.get("wm_subdir", True)), self._on_switch_changed, "subdir"))
+        s.addWidget(self._switch_row(
+            "抹掉 GPS 定位", "输出图不带拍摄地点，其余 EXIF 保留",
+            bool(st.get("wm_strip_gps", False)), self._on_switch_changed, "gps"))
+        s.addSpacing(12)
+        s.addWidget(make_divider())
+        s.addSpacing(14)
+
+        # 区域
+        s.addWidget(section_header("区域", "crop"))
+        s.addSpacing(6)
+        self.box_empty = make_label("未框选 · 自动处理整张\n在预览图上拖动可框选局部，右键框可删除",
+                                    "muted", wrap=True)
+        s.addWidget(self.box_empty)
+        self.box_list_layout = QVBoxLayout()
+        self.box_list_layout.setContentsMargins(0, 0, 0, 0)
+        self.box_list_layout.setSpacing(6)
+        s.addLayout(self.box_list_layout)
+        self.btn_clear_boxes = Button("清空区域", "ghost", height=28, icon_size=13,
+                                      command=self._clear_boxes)
+        self.btn_clear_boxes.setVisible(False)
+        s.addWidget(self.btn_clear_boxes, 0, Qt.AlignmentFlag.AlignLeft)
+        s.addSpacing(12)
+        s.addWidget(make_divider())
+        s.addSpacing(14)
+
+        # 处理方式
+        s.addWidget(section_header("处理方式", "sparkles"))
+        s.addSpacing(8)
+        self.hq_ready = bool(wm_svc.lama_available())
+        self.seg_method = Segmented(
+            [("auto", "自动"), ("hq", "LaMa"), ("pm", "纹理"), ("tiled", "平铺")],
+            value=self._saved_method(), compact=True,
+            command=self._method_changed)
+        s.addWidget(self.seg_method, 0, Qt.AlignmentFlag.AlignLeft)
+        s.addSpacing(6)
+        self.hq_hint = make_label(wm_svc.lama_status(), "muted", wrap=True)
+        s.addWidget(self.hq_hint)
+        s.addSpacing(10)
+
         self.btn_more = Button("更多选项", "ghost", icon="chevron-down",
-                               height=32, icon_size=14, command=self._toggle_more)
-        d.addWidget(self.btn_more, 0, Qt.AlignmentFlag.AlignLeft)
+                               height=30, icon_size=14, command=self._toggle_more)
+        s.addWidget(self.btn_more, 0, Qt.AlignmentFlag.AlignLeft)
 
         self.more_body = QWidget()
         md = QVBoxLayout(self.more_body)
         md.setContentsMargins(0, 0, 0, 0)
         md.setSpacing(0)
-        md.addSpacing(12)
+        md.addSpacing(8)
         md.addWidget(make_divider())
         md.addSpacing(12)
-        md.addWidget(section_header("手动指定区域", "crop",
-                                    "拖框更直接；这里按预设或百分比指定"))
-        md.addSpacing(10)
+        md.addWidget(make_label("按数值指定区域", "h3"))
+        md.addSpacing(8)
         preset = st.get("wm_preset", "rb")
         if preset not in self.PRESET_VALUES:
             preset = "rb"
@@ -256,11 +446,11 @@ class WatermarkPage(Page):
             [("rb", "右下角"), ("lb", "左下角"), ("bottom", "底部整条")],
             value=preset, compact=True, command=self._apply_preset)
         md.addWidget(self.seg_preset, 0, Qt.AlignmentFlag.AlignLeft)
-        md.addSpacing(12)
+        md.addSpacing(10)
         default = self.PRESET_VALUES.get(preset, self.PRESET_VALUES["rb"])
         grid = QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(10)
+        grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(8)
         self.vars: dict[str, QLineEdit] = {}
         for idx, (key, label, value) in enumerate((
@@ -271,88 +461,45 @@ class WatermarkPage(Page):
             cell = QWidget()
             cl = QVBoxLayout(cell)
             cl.setContentsMargins(0, 0, 0, 0)
-            cl.setSpacing(4)
+            cl.setSpacing(3)
             cl.addWidget(make_label(label, "muted"))
             edit = QLineEdit(str(st.get("wm_" + key, value)))
-            edit.setMinimumHeight(32)
+            edit.setMinimumHeight(30)
             edit.returnPressed.connect(self.refresh_preview)
             cl.addWidget(edit)
             self.vars[key] = edit
             grid.addWidget(cell, idx // 2, idx % 2)
         md.addLayout(grid)
         md.addSpacing(10)
-
-        md.addWidget(self._switch_row(
-            "存到「_去水印」子文件夹", "关掉就存在原图旁边，仍不会覆盖原图",
-            bool(st.get("wm_subdir", True))))
-        md.addSpacing(8)
-        md.addWidget(self._switch_row(
-            "抹掉 GPS 定位", "输出图不带拍摄地点，其余 EXIF 和 ICC 照旧保留",
-            bool(st.get("wm_strip_gps", False))))
-        md.addSpacing(10)
-        md.addWidget(make_divider())
-        md.addSpacing(12)
-        md.addWidget(section_header("处理方式", "edit",
-                                    "浅色水印一律先反解；这里选“补图”用哪一档"))
-        md.addSpacing(10)
-        self.hq_ready = bool(wm_svc.lama_available())
-        self.seg_method = Segmented(
-            [("auto", "自动"), ("hq", "LaMa"), ("pm", "纹理"), ("tiled", "平铺")],
-            value=self._saved_method(), compact=True,
-            command=self._method_changed)
-        md.addWidget(self.seg_method, 0, Qt.AlignmentFlag.AlignLeft)
-        md.addSpacing(6)
-        self.hq_hint = make_label(wm_svc.lama_status(), "muted", wrap=True)
-        md.addWidget(self.hq_hint)
-        md.addSpacing(12)
         tools_row = QHBoxLayout()
-        tools_row.setSpacing(6)
-        tools_row.addWidget(Button("按数值添加", "secondary", height=34,
+        tools_row.setSpacing(4)
+        tools_row.addWidget(Button("添加区域", "secondary", height=30,
+                                   icon="plus", icon_size=13,
                                    command=self._add_from_fields))
-        tools_row.addWidget(Button("清空区域", "ghost", height=34,
-                                   command=self._clear_boxes))
-        tools_row.addWidget(Button("存标注框", "ghost", height=34,
+        tools_row.addWidget(Button("存标注框", "ghost", height=30,
                                    command=self._save_boxes_label))
         tools_row.addStretch(1)
         md.addLayout(tools_row)
         md.addSpacing(12)
-        self.btn_fill = Button("整块补图（不认浅色）", "secondary", height=34,
-                               command=self.start)
-        md.addWidget(self.btn_fill, 0, Qt.AlignmentFlag.AlignLeft)
+        md.addWidget(make_divider())
+        md.addSpacing(12)
+        md.addWidget(make_label("整块补图（不认浅色）", "h3"))
         md.addSpacing(6)
-        md.addWidget(make_label(
-            "深色/不透明水印（框里认不出浅色）才用这个：整块重画，"
-            "纹理会被重建，处理完记得看一眼。", "muted", wrap=True))
+        md.addWidget(make_label("深色或不透明水印才用：整块重画，纹理会被重建。",
+                                "muted", wrap=True))
+        md.addSpacing(8)
+        self.btn_fill = Button("整块补图", "secondary", height=32,
+                               icon="eraser", icon_size=14, command=self.start)
+        md.addWidget(self.btn_fill, 0, Qt.AlignmentFlag.AlignLeft)
         self.more_body.setVisible(False)
-        d.addWidget(self.more_body)
-        d.addStretch(1)
-
-        # ---- 右：预览
-        prev_card = Card(padding=18)
-        p = prev_card.body
-        p.setSpacing(0)
-        p.addWidget(section_header("预览", "image",
-                                   "在图上拖框＝只处理框里；不拖就是整张"))
-        p.addSpacing(12)
-        self.canvas = _PreviewCanvas(self)
-        p.addWidget(self.canvas, 1)
-        p.addSpacing(8)
-        self.status = make_label("", "muted", wrap=True)
-        p.addWidget(self.status)
-
-        body_row.addWidget(card, 2)
-        body_row.addWidget(prev_card, 3)
-
-        body.addWidget(make_label(
-            "只用于处理你自己有版权的照片：补上去的内容来自画面本身，"
-            "水印压在主体或文字上时不可能完全无痕，处理完记得看一眼。",
-            "faint", wrap=True))
-        body.addStretch(1)
+        s.addWidget(self.more_body)
+        s.addStretch(1)
 
         self._paint_status()
         self._lock(False)
 
-    def _switch_row(self, title: str, desc: str, value: bool) -> QWidget:
+    def _switch_row(self, title: str, desc: str, value: bool, command=None,
+                    key: str = "") -> QWidget:
         box = QWidget()
         row = QHBoxLayout(box)
         row.setContentsMargins(0, 4, 0, 4)
@@ -363,12 +510,24 @@ class WatermarkPage(Page):
         col.addWidget(make_label(desc, "muted", wrap=True))
         row.addLayout(col, 1)
         sw = ToggleSwitch(checked=value)
+        if command is not None:
+            sw.toggled.connect(lambda v, k=key: command(k, bool(v)))
         row.addWidget(sw, 0, Qt.AlignmentFlag.AlignVCenter)
-        if title.startswith("存到"):
+        if key == "subdir":
             self.sw_subdir = sw
-        else:
+        elif key == "gps":
             self.sw_gps = sw
         return box
+
+    def _on_switch_changed(self, key: str, value: bool) -> None:
+        if key == "subdir":
+            self.settings["wm_subdir"] = value
+        elif key == "gps":
+            self.settings["wm_strip_gps"] = value
+        try:
+            self.settings.save()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ 取值
     def _box(self):
@@ -397,17 +556,35 @@ class WatermarkPage(Page):
 
     # ------------------------------------------------------------ 区域
     def _update_box_hint(self) -> None:
+        while self.box_list_layout.count():
+            item = self.box_list_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
         n = len(self.boxes)
-        self.box_hint.setText(
-            f"已框 {n} 处 · 再点只处理这些框；框里没东西会自动改整张"
-            if n else "未框选 · 点「一键去水印」自动找整张")
+        self.box_empty.setVisible(n == 0)
+        self.btn_clear_boxes.setVisible(n > 0)
+        for i, b in enumerate(self.boxes):
+            chip = QFrame()
+            chip.setObjectName("boxChip")
+            rl = QHBoxLayout(chip)
+            rl.setContentsMargins(9, 3, 3, 3)
+            rl.setSpacing(6)
+            rl.addWidget(IconLabel("crop", "red", 13))
+            text = (f"框 {i + 1} · {b[0] * 100:.0f}%, {b[1] * 100:.0f}% · "
+                    f"{(b[2] - b[0]) * 100:.0f}%×{(b[3] - b[1]) * 100:.0f}%")
+            rl.addWidget(make_label(text, "muted"), 1)
+            rl.addWidget(IconButton("x", "删除这个框", size=24, icon_size=12,
+                                    command=lambda idx=i: self.remove_box(idx)))
+            self.box_list_layout.addWidget(chip)
+        self.canvas.update()
 
     def add_box(self, box) -> None:
         self.boxes.append(tuple(box))
         self._auto_boxes = False
         self._remember_boxes()
         self._update_box_hint()
-        self.canvas.update()
 
     def remove_box(self, index: int) -> None:
         if 0 <= index < len(self.boxes):
@@ -415,7 +592,6 @@ class WatermarkPage(Page):
             self._auto_boxes = False
             self._remember_boxes()
             self._update_box_hint()
-            self.canvas.update()
 
     def _add_from_fields(self) -> None:
         box = self._box()
@@ -429,7 +605,6 @@ class WatermarkPage(Page):
         self._auto_boxes = False
         self._remember_boxes()
         self._update_box_hint()
-        self.canvas.update()
 
     def _save_boxes_label(self) -> None:
         photos = self._photos_cache or []
@@ -469,8 +644,34 @@ class WatermarkPage(Page):
             pass
 
     # ------------------------------------------------------------ 照片与预览
+    def _on_path_entered(self) -> None:
+        raw = self.path_edit.text().strip().strip('"')
+        if not raw:
+            self._reset_result()
+            self._photos_cache = []
+            self._load_preview()
+            self._redraw()
+            return
+        self.set_photo(raw)
+
+    def set_photo(self, path: str) -> None:
+        path = os.path.normpath(str(path or "").strip().strip('"'))
+        if not path:
+            return
+        if self._auto_boxes:
+            self.boxes = []
+            self._auto_boxes = False
+            self._update_box_hint()
+        self.path_edit.setText(path)
+        self.settings["wm_photo"] = path
+        try:
+            self.settings.save()
+        except Exception:
+            pass
+        self.refresh_preview()
+
     def _browse(self) -> None:
-        hinted = self.path_card.text().strip().strip('"')
+        hinted = self.path_edit.text().strip().strip('"')
         start = Path(hinted) if hinted else Path(
             self.settings.get("wm_photo") or self.settings.get("last_dir")
             or str(Path.home()))
@@ -481,22 +682,11 @@ class WatermarkPage(Page):
         chosen, _ = QFileDialog.getOpenFileName(
             self, "选择要处理的照片", initial,
             f"照片 ({patterns});;所有文件 (*.*)")
-        if not chosen:
-            return
-        self.path_card.set_text(os.path.normpath(chosen))
-        self.settings["wm_photo"] = self.path_card.text()
-        if self._auto_boxes:
-            self.boxes = []
-            self._auto_boxes = False
-            self._update_box_hint()
-        try:
-            self.settings.save()
-        except Exception:
-            pass
-        self.refresh_preview()
+        if chosen:
+            self.set_photo(chosen)
 
     def _photos(self) -> list:
-        raw = self.path_card.text().strip().strip('"')
+        raw = self.path_edit.text().strip().strip('"')
         if not raw:
             return []
         path = Path(raw)
@@ -512,38 +702,73 @@ class WatermarkPage(Page):
 
     def refresh_preview(self) -> None:
         self._photos_cache = self._photos()
+        self._reset_result()
         self._load_preview()
         self._redraw()
+
+    def _reset_result(self) -> None:
+        self._after_path = None
+        self.canvas.set_after(None)
+        self.canvas.set_mode("before")
+        self.seg_view.set_value("before")
+        self.seg_view.setVisible(False)
+        self.btn_open_out.setVisible(False)
+        self.btn_compare.setVisible(False)
 
     def _load_preview(self) -> None:
         photos = self._photos_cache or []
         if not photos:
             self._preview_img = None
             self._preview_path = None
-            self.canvas.set_image(None, "选一张照片，自动预览")
+            self.canvas.set_before(None)
+            self.file_name.set_full_text("未选择照片")
+            self.file_meta.setText("")
             return
         first = photos[0]
         try:
             with Image.open(first) as im:
+                size = ImageOps.exif_transpose(im).size
                 thumb = ImageOps.exif_transpose(im).convert("RGB").copy()
             thumb.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
             self._preview_img = pil_to_qimage(thumb)
             self._preview_path = first
-            self.canvas.set_image(self._preview_img)
+            self.canvas.set_before(self._preview_img)
         except Exception:
             self._preview_img = None
             self._preview_path = None
-            self.canvas.set_image(None, "这张图读不出来，换一张试试")
+            self.canvas.set_before(None)
+            self.file_name.set_full_text(first.name)
+            self.file_meta.setText("读不出来")
+            self._status_body = "这张图读不出来，换一张试试"
             return
-        self._status_body = f"共 {len(photos):,} 张 · 预览：{Path(first).name}"
+        try:
+            size_kb = first.stat().st_size / 1024.0
+            size_text = (f"{size_kb / 1024:.1f} MB" if size_kb >= 1024
+                         else f"{size_kb:.0f} KB")
+        except Exception:
+            size_text = ""
+        self.file_name.set_full_text(first.name)
+        self.file_meta.setText(f"{size[0]} × {size[1]}" + (f" · {size_text}" if size_text else ""))
+        self.path_edit.setCursorPosition(0)
+        self._status_body = "拖框可只处理局部；不拖则整张自动找"
 
     def _redraw(self) -> None:
         self.canvas.update()
         self._paint_status()
 
+    def _view_changed(self, value) -> None:
+        self.canvas.set_mode(str(value))
+        if not self.boxes:
+            if self.canvas.mode() == "split":
+                self.box_empty.setText(
+                    "未框选 · 自动处理整张\n切到「原图」或「结果」可拖框选局部")
+            else:
+                self.box_empty.setText(
+                    "未框选 · 自动处理整张\n在预览图上拖动可框选局部，右键框可删除")
+
     # ------------------------------------------------------------ 档位
     def _toggle_more(self) -> None:
-        show = not self.more_body.isVisible()
+        show = self.more_body.isHidden()
         self.more_body.setVisible(show)
         self.btn_more.setText("收起选项" if show else "更多选项")
         self.btn_more.set_icon_name("chevron-up" if show else "chevron-down")
@@ -578,9 +803,23 @@ class WatermarkPage(Page):
         self.busy = busy
         self.btn_run.setText(label if busy else "一键去水印")
         self.btn_run.setEnabled(not busy)
+        self.btn_change.setEnabled(not busy)
+        self.path_edit.setEnabled(not busy)
         fill = getattr(self, "btn_fill", None)
         if fill is not None:
             fill.setEnabled(not busy)
+        self.canvas.set_busy(busy, label)
+
+    def cancel_run(self) -> None:
+        if not self.busy or self._handle is None:
+            return
+        try:
+            self._handle.cancel.set()
+        except Exception:
+            return
+        self.canvas.set_cancelling()
+        self._paint_status("正在取消，等当前步骤结束…")
+        self.win.log("去水印：已请求取消", "info")
 
     def _route_text(self) -> str:
         seg = getattr(self, "seg_method", None)
@@ -592,7 +831,7 @@ class WatermarkPage(Page):
         if body is not None:
             self._status_body = body
         try:
-            self.status.setText(f"{self._route_text()} · {self._status_body}")
+            self.status.set_full_text(f"{self._route_text()} · {self._status_body}")
         except RuntimeError:
             pass
 
@@ -663,7 +902,7 @@ class WatermarkPage(Page):
     def on_progress(self, payload) -> None:
         try:
             index, total, name = payload
-            self.status.setText(f"处理中 {index:,}/{total:,} · {name}")
+            self._paint_status(f"处理中 {index:,}/{total:,} · {name}")
         except Exception:
             pass
 
@@ -784,7 +1023,6 @@ class WatermarkPage(Page):
                 self.boxes = []
                 self._auto_boxes = False
                 self._update_box_hint()
-                self.canvas.update()
                 self._paint_status("框里没找到水印，已改按整张自动找")
                 self.win.log("框里没找到可处理的水印，已改按整张自动找…", "info")
                 self.start_light()
@@ -835,7 +1073,6 @@ class WatermarkPage(Page):
             self.boxes = [tuple(float(v) for v in b) for b in got]
             self._auto_boxes = True
             self._update_box_hint()
-            self.canvas.update()
             parts.append(f"已框出 {len(self.boxes)} 处残留")
             self.win.log(f"已把 {len(self.boxes)} 处残留框在预览上，"
                          "再点一次「一键去水印」只会动这些框", "info")
@@ -846,27 +1083,56 @@ class WatermarkPage(Page):
         if result.get("report"):
             self.win.log(f"逐张报告：{result['report']}", "ok")
         self.win.toast(text, "warn" if failed else "ok")
-        if done and self._last_mode == "light":
-            self._show_light_preview(where, done)
+        if done and self._last_mode in ("light", "box"):
+            self._show_result_compare(photos[0] if photos else None)
 
-    def _show_light_preview(self, where: str, done: int) -> None:
-        photos = self._photos_cache or []
-        if not photos:
+    # ------------------------------------------------------------ 结果对比
+    def _show_result_compare(self, src) -> None:
+        """处理完直接把结果读进预览区做滑动对比，不再弹窗打断。"""
+        if not src or self._preview_img is None:
             return
         _out_dir, subdir = self._last_out
         try:
-            after = wm_svc.output_path_of(photos[0], subdir=subdir)
+            after = wm_svc.output_path_of(src, subdir=subdir)
         except Exception:
-            return
+            after = None
         if not after:
             return
-        note = f"{done:,} 张已完成" if done > 1 else "1 张已完成"
         try:
-            dlg = LightPreviewDialog(self.win, photos[0], after, note)
+            with Image.open(after) as im:
+                thumb = ImageOps.exif_transpose(im).convert("RGB").copy()
+            thumb.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+            after_img = pil_to_qimage(thumb)
+        except Exception as exc:
+            self.win.log(f"结果预览读取失败：{exc}", "warn")
+            return
+        self._after_path = Path(after)
+        self.canvas.set_images(self._preview_img, after_img)
+        self.seg_view.set_value("split")
+        self.seg_view.setVisible(True)
+        self._view_changed("split")
+        self.btn_open_out.setVisible(True)
+        self.btn_compare.setVisible(True)
+
+    def _open_output(self) -> None:
+        if self._after_path is not None:
+            self.win.reveal_file(str(self._after_path))
+
+    def _open_preview_dialog(self) -> None:
+        photos = self._photos_cache or []
+        if not photos or self._after_path is None:
+            return
+        note = "拖动中线看差异"
+        try:
+            dlg = LightPreviewDialog(self.win, photos[0], str(self._after_path), note)
             dlg.show()
             self._preview_dlg = dlg
         except Exception as exc:
             self.win.log(f"前后对照打开失败：{exc}", "warn")
+
+    def _show_light_preview(self, where: str, done: int) -> None:
+        """保留旧入口：打开大图对比窗。"""
+        self._open_preview_dialog()
 
     # ------------------------------------------------------------ 主题
     def refresh_theme(self) -> None:

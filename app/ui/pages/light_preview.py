@@ -1,14 +1,14 @@
-"""去水印前后对照弹窗：左边原图、右边结果，同步缩放拖动。"""
+"""去水印前后对照弹窗：单窗滑动对比（拖中线看差异），支持滚轮缩放与拖动平移。"""
 from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QVBoxLayout
 
 from ...core.thumbnails import pil_to_qimage
-from ..imageview import ImagePane
-from ..widgets import Button, make_label
+from ..imageview import SplitPane
+from ..widgets import Button, ElidedLabel, Segmented, make_label
 from .compare import _load_rgb
 
 
@@ -21,42 +21,41 @@ class LightPreviewDialog(QDialog):
         self.setWindowTitle(f"前后对照 · {self.after_path.name}")
         self.resize(1120, 720)
         self.setMinimumSize(760, 520)
-        self.zoom = 0.0
-        self.pan = [0.0, 0.0]
-        self._drag = None
         self._build(note)
         self._load()
 
     def _build(self, note: str) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(16, 12, 16, 12)
-        outer.setSpacing(8)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(10)
 
         head = QHBoxLayout()
-        head.setSpacing(12)
-        head.addWidget(make_label("处理前", "h3"))
-        if note:
-            head.addWidget(make_label(note, "muted"))
-        head.addStretch(1)
-        after = make_label("处理后", "h3")
-        after.setProperty("tone", "green")
-        head.addWidget(after)
+        head.setSpacing(10)
+        title = make_label("处理前后对比", "h2")
+        head.addWidget(title)
+        self._name = ElidedLabel(self.after_path.name, "muted")
+        head.addWidget(self._name, 1)
+        self.seg_view = Segmented(
+            [("split", "滑动对比"), ("before", "原图"), ("after", "结果")],
+            value="split", compact=True, command=self._set_mode)
+        head.addWidget(self.seg_view)
+        head.addWidget(Button("适应", "ghost", height=30, icon_size=13,
+                              command=self._fit))
+        head.addWidget(Button("1:1", "ghost", height=30, command=self._actual))
         outer.addLayout(head)
 
-        body = QHBoxLayout()
-        body.setSpacing(6)
-        self.pane_before = ImagePane(self, placeholder="加载中…",
-                                     zoom_enabled=False, pan_enabled=False)
-        self.pane_after = ImagePane(self, placeholder="加载中…",
-                                    zoom_enabled=False, pan_enabled=False)
-        for pane in (self.pane_before, self.pane_after):
-            pane.installEventFilter(self)
-            body.addWidget(pane, 1)
-        outer.addLayout(body, 1)
+        self.pane = SplitPane(self, placeholder="加载中…",
+                              zoom_enabled=True, pan_enabled=True)
+        outer.addWidget(self.pane, 1)
 
         foot = QHBoxLayout()
-        foot.addWidget(make_label("滚轮缩放 · 拖动平移 · Esc 关闭", "muted"))
+        foot.setSpacing(8)
+        hint = note or "拖动中线看差异"
+        foot.addWidget(make_label(f"{hint} · 滚轮缩放 · 双击复位 · Esc 关闭", "muted"))
         foot.addStretch(1)
+        self.btn_reveal = Button("打开所在文件夹", "ghost", icon="folder-open",
+                                 height=32, icon_size=14, command=self._reveal)
+        foot.addWidget(self.btn_reveal)
         close = Button("关闭", "secondary", height=32, command=self.close)
         close.setFixedWidth(88)
         foot.addWidget(close)
@@ -73,57 +72,42 @@ class LightPreviewDialog(QDialog):
             if token != 1:
                 return
             before, after = result
-            self.pane_before.set_image(pil_to_qimage(before))
-            self.pane_after.set_image(pil_to_qimage(after))
-            self._apply()
+            self.pane.set_images(pil_to_qimage(before), pil_to_qimage(after))
+            self.pane.set_mode(self.seg_view.value())
+            self._name.set_full_text(
+                f"{self.after_path.name} · {before.width()} × {before.height()}")
 
         def fail(_exc, _tb):
-            self.pane_before.set_placeholder("这张图读不出来")
-            self.pane_after.set_placeholder("这张图读不出来")
+            self.pane.set_placeholder("这张图读不出来")
 
         self.win.runner.submit(work, on_ok=done, on_err=fail, name="light-preview")
 
-    def _apply(self) -> None:
-        for pane in (self.pane_before, self.pane_after):
-            pane.zoom = self.zoom
-            pane.pan = list(self.pan)
-            pane.update()
-
     # ------------------------------------------------------------ 交互
-    def eventFilter(self, obj, event):  # noqa: N802
-        if obj in (self.pane_before, self.pane_after):
-            etype = event.type()
-            if etype == QEvent.Type.Wheel:
-                delta = event.angleDelta().y()
-                if delta:
-                    base = self.zoom if self.zoom > 0 else (
-                        self.pane_before.fit_scale() or 1.0)
-                    factor = 1.15 if delta > 0 else 1 / 1.15
-                    self.zoom = max(0.05, min(12.0, base * factor))
-                    self._apply()
-                return True
-            if etype == QEvent.Type.MouseButtonPress and \
-                    event.button() == Qt.MouseButton.LeftButton:
-                self._drag = (event.position().x(), event.position().y(),
-                              list(self.pan))
-                obj.setCursor(Qt.CursorShape.ClosedHandCursor)
-                return True
-            if etype == QEvent.Type.MouseMove and self._drag is not None:
-                x0, y0, base = self._drag
-                self.pan = [base[0] + (event.position().x() - x0),
-                            base[1] + (event.position().y() - y0)]
-                self._apply()
-                return True
-            if etype == QEvent.Type.MouseButtonRelease and \
-                    event.button() == Qt.MouseButton.LeftButton and \
-                    self._drag is not None:
-                self._drag = None
-                obj.unsetCursor()
-                return True
-        return super().eventFilter(obj, event)
+    def _set_mode(self, value) -> None:
+        self.pane.set_mode(str(value))
+
+    def _fit(self) -> None:
+        self.pane.set_fit()
+
+    def _actual(self) -> None:
+        self.pane.set_actual()
+
+    def _reveal(self) -> None:
+        try:
+            self.win.reveal_file(str(self.after_path))
+        except Exception:
+            pass
 
     def keyPressEvent(self, event):  # noqa: N802
-        if event.key() == Qt.Key.Key_Escape:
+        key = event.key()
+        if key == Qt.Key.Key_Escape:
             self.close()
+            return
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            if self.pane.mode() != "split":
+                self.seg_view.set_value("split")
+                self.pane.set_mode("split")
+            delta = -0.02 if key == Qt.Key.Key_Left else 0.02
+            self.pane.set_split(self.pane.split() + delta, emit=True)
             return
         super().keyPressEvent(event)

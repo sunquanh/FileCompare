@@ -8,14 +8,14 @@ from __future__ import annotations
 from string import Template
 
 LIGHT = {
-    "bg": "#F3F5F9", "bg_soft": "#ECEFF6", "sidebar": "#FFFFFF",
-    "card": "#FFFFFF", "card_hover": "#F7F9FD", "card_inset": "#F4F6FB",
-    "input": "#FFFFFF", "border": "#DFE4EE", "border_soft": "#EAEEF5",
-    "border_strong": "#C9D1DF",
-    "text": "#161B27", "text_dim": "#5A6476", "muted": "#8B94A7",
-    "faint": "#AEB6C6", "on_accent": "#FFFFFF",
-    "accent": "#4160F0", "accent_hover": "#3452DC", "accent_pressed": "#2C46C4",
-    "accent_dim": "#E8EDFE", "accent_soft": "#EEF2FF",
+    "bg": "#F1F3F8", "bg_soft": "#E9EDF5", "sidebar": "#FFFFFF",
+    "card": "#FFFFFF", "card_hover": "#F8FAFE", "card_inset": "#F3F5FA",
+    "input": "#FFFFFF", "border": "#D9DFEA", "border_soft": "#E6EAF2",
+    "border_strong": "#BFC8D8",
+    "text": "#121724", "text_dim": "#556074", "muted": "#8791A5",
+    "faint": "#AAB2C3", "on_accent": "#FFFFFF",
+    "accent": "#3D5BF0", "accent_hover": "#2F4CDD", "accent_pressed": "#2740C2",
+    "accent_dim": "#E6ECFE", "accent_soft": "#F0F3FF",
     "green": "#0E9F6E", "green_dim": "#E1F5EC",
     "amber": "#B8770F", "amber_dim": "#FBF0D9",
     "red": "#D93A45", "red_hover": "#C22F3A", "red_dim": "#FCE8EA",
@@ -35,7 +35,7 @@ LIGHT = {
 }
 
 DARK = {
-    "bg": "#0B0E15", "bg_soft": "#0E121A", "sidebar": "#0D1119",
+    "bg": "#0A0D14", "bg_soft": "#0E121A", "sidebar": "#0D1119",
     "card": "#141A25", "card_hover": "#192130", "card_inset": "#10151F",
     "input": "#0F141E", "border": "#232C3D", "border_soft": "#1A2231",
     "border_strong": "#303B50",
@@ -114,7 +114,7 @@ QPushButton#navItem {
     border: none; background: transparent; color: $text_dim; font-size: 13px;
 }
 QPushButton#navItem:hover { background: $nav_hover; color: $text; }
-QPushButton#navItem[active="true"] { background: $nav_active; color: $accent; font-weight: 600; }
+QPushButton#navItem[active="true"] { background: $nav_active; color: $accent; font-weight: 600; border-left: 3px solid $accent; padding-left: 9px; }
 QPushButton#recentItem { text-align: left; padding: 7px 12px; margin: 0 12px; border-radius: 8px;
     border: none; background: transparent; color: $muted; font-size: 12px; }
 QPushButton#recentItem:hover { background: $nav_hover; color: $text; }
@@ -123,13 +123,17 @@ QFrame#brandDivider { background: $border_soft; max-height: 1px; min-height: 1px
 QFrame#actionBar { background: $bg_soft; border-top: 1px solid $border_soft; }
 
 /* ---------- 卡片与文字 ---------- */
-QFrame#card { background: $card; border: 1px solid $border_soft; border-radius: 14px; }
-QFrame#cardHover { background: $card; border: 1px solid $border; border-radius: 14px; }
+QFrame#card { background: $card; border: 1px solid $border_soft; border-radius: 16px; }
+QFrame#cardHover { background: $card; border: 1px solid $border; border-radius: 16px; }
+QFrame#card[drop="true"] { background: $accent_soft; border: 1px dashed $accent; }
 QFrame#inset { background: $card_inset; border: 1px solid $border_soft; border-radius: 10px; }
 QFrame#divider { background: $border_soft; max-height: 1px; min-height: 1px; }
-QLabel#h1 { font-size: 23px; font-weight: 700; color: $text; }
+QFrame#boxChip { background: $chip_bg; border: 1px solid $chip_border; border-radius: 9px; }
+QFrame#boxChip:hover { border-color: $border_strong; }
+QLabel#h1 { font-size: 24px; font-weight: 700; color: $text; }
 QLabel#h2 { font-size: 15px; font-weight: 700; color: $text; }
 QLabel#h3 { font-size: 13px; font-weight: 600; color: $text; }
+QLabel#fileName { font-size: 13px; font-weight: 600; color: $text; }
 QLabel#subtitle { font-size: 13px; color: $text_dim; }
 QLabel#body { font-size: 13px; color: $text; }
 QLabel#dim { font-size: 13px; color: $text_dim; }
@@ -154,6 +158,8 @@ QLineEdit {
 }
 QLineEdit:hover { border-color: $border_strong; }
 QLineEdit:focus { border: 1px solid $accent; }
+QLineEdit[state="ok"] { border-color: $keep_border; }
+QLineEdit[state="bad"] { border-color: $red; }
 QLineEdit:disabled { color: $faint; background: $card_inset; border-color: $border_soft; }
 QLineEdit#search { padding-left: 32px; }
 QLineEdit#small { padding: 5px 8px; font-size: 12px; }
@@ -173,13 +179,20 @@ QPushButton[kind="ghost"]:hover { background: $nav_hover; color: $text; }
 QPushButton[kind="soft"] { background: $accent_dim; color: $accent; border: 1px solid transparent; }
 QPushButton[kind="soft"]:hover { background: $accent_soft; border-color: $accent_dim; }
 QPushButton[kind="danger"] { background: $red; color: #FFFFFF; font-weight: 600; border: 1px solid $red; }
-QPushButton[kind="danger"]:hover { background: $red_hover; }
+QPushButton[kind="danger"]:hover { background: $red_hover; border-color: $red_hover; }
+QPushButton[kind="danger"]:pressed { background: $red_hover; }
 QPushButton[kind="dangerSoft"] { background: $red_dim; color: $red; border: 1px solid transparent; }
 QPushButton[kind="dangerSoft"]:hover { border-color: $red; }
 QPushButton[kind="success"] { background: $green_dim; color: $green; border: 1px solid $keep_border; }
 QPushButton[kind="success"]:hover { border-color: $green; }
 QPushButton:disabled { background: $card_inset; color: $faint; border: 1px solid $border_soft; }
 QPushButton[kind="ghost"]:disabled { background: transparent; border: 1px solid transparent; color: $faint; }
+QPushButton[kind="secondary"]:pressed { background: $bg_soft; }
+QPushButton#toolBtn { background: transparent; border: 1px solid transparent; border-radius: 8px;
+    padding: 0; color: $text_dim; font-size: 12px; font-weight: 500; }
+QPushButton#toolBtn:hover { background: $nav_hover; color: $text; }
+QPushButton#toolBtn:checked { background: $accent_dim; color: $accent; }
+QPushButton#toolBtn:disabled { background: transparent; color: $faint; }
 QPushButton#linkBtn { background: transparent; border: none; color: $muted; padding: 4px 6px; font-size: 12px; }
 QPushButton#linkBtn:hover { color: $text; }
 

@@ -25,6 +25,7 @@ DEFAULTS = {
     "reference": "",
     "quick_scan": False,
     "cache": True,
+    "scan_adv_open": False,
     "check_update": True,
     "keep_rule": "best",
     "sort_key": "wasted",

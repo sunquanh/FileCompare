@@ -1,15 +1,15 @@
-"""运行日志页：等宽日志面板，按级别着色，自动滚动到底部。"""
+"""运行日志页：等宽日志面板，按级别着色，支持级别筛选、自动滚动开关与复制。"""
 from __future__ import annotations
 
 import html
 from datetime import datetime
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QPlainTextEdit, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QPlainTextEdit,
+                               QVBoxLayout, QWidget)
 
 from .. import theme
-from ..widgets import Button, IconLabel, make_label, make_divider
+from ..widgets import Button, Segmented, ToggleSwitch, make_label, make_divider
 from .base import Page, make_header
 
 _MAX_LINES = 3000
@@ -23,6 +23,9 @@ class LogPage(Page):
     def __init__(self, win, parent=None):
         super().__init__(win, parent)
         self._lines = 0
+        self._entries: list[tuple[str, str, str]] = []
+        self._filter = "all"
+        self._auto = True
         self.incoming.connect(self._append)
         self._build()
 
@@ -31,11 +34,19 @@ class LogPage(Page):
         outer.setContentsMargins(32, 24, 32, 22)
         outer.setSpacing(0)
 
-        clear_btn = Button("清空日志", "ghost", icon="trash", height=34,
-                           icon_size=15, command=self.clear)
+        actions = QWidget()
+        al = QHBoxLayout(actions)
+        al.setContentsMargins(0, 0, 0, 0)
+        al.setSpacing(4)
+        self.btn_copy = Button("复制", "ghost", icon="copy", height=34,
+                               icon_size=15, command=self.copy_all)
+        self.btn_clear = Button("清空", "ghost", icon="trash", height=34,
+                                icon_size=15, command=self.clear)
+        al.addWidget(self.btn_copy)
+        al.addWidget(self.btn_clear)
         outer.addWidget(make_header(
             "运行日志", "扫描过程中的步骤、跳过项和清理记录都在这里。",
-            right=clear_btn))
+            right=actions))
 
         panel = QFrame(self)
         panel.setObjectName("logPanel")
@@ -47,9 +58,9 @@ class LogPage(Page):
 
         bar = QFrame(panel)
         bar.setObjectName("logBar")
-        bar.setFixedHeight(36)
+        bar.setFixedHeight(40)
         bl = QHBoxLayout(bar)
-        bl.setContentsMargins(14, 0, 14, 0)
+        bl.setContentsMargins(14, 0, 10, 0)
         bl.setSpacing(7)
         dot = QWidget(bar)
         dot.setFixedSize(8, 8)
@@ -60,7 +71,17 @@ class LogPage(Page):
         title.setStyleSheet("font-family: " + theme.MONO_FONT + "; font-size: 12px;")
         bl.addWidget(title)
         bl.addStretch(1)
-        bl.addWidget(make_label("自动滚动", "faint"))
+        self.seg_filter = Segmented(
+            [("all", "全部"), ("ok", "成功"), ("warn", "警告"), ("err", "错误")],
+            value="all", compact=True, command=self._set_filter)
+        bl.addWidget(self.seg_filter)
+        bl.addSpacing(8)
+        self.sw_auto = ToggleSwitch(checked=True, command=self._set_auto)
+        self.sw_auto.setToolTip("新日志出现时自动滚动到底部")
+        bl.addWidget(self.sw_auto)
+        auto_label = make_label("自动滚动", "muted")
+        auto_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        bl.addWidget(auto_label)
         play.addWidget(bar)
         play.addWidget(make_divider())
 
@@ -82,38 +103,76 @@ class LogPage(Page):
             pass
 
     def _append(self, message: str, level: str) -> None:
-        p = theme.palette()
-        colors = {"ok": p["green"], "warn": p["amber"], "err": p["red"]}
-        color = colors.get(level, p["text_dim"])
+        stamp = f"{datetime.now():%H:%M:%S}"
+        self._entries.append((stamp, message, level))
+        if len(self._entries) > _MAX_LINES:
+            self._entries = self._entries[-_TRIM_TO:]
+            self._rebuild()
+            return
+        if not self._matches(level):
+            return
         scrollbar = self.view.verticalScrollBar()
         at_bottom = scrollbar.value() >= scrollbar.maximum() - 4
-        stamp = f"{datetime.now():%H:%M:%S}"
-        text = html.escape(message).replace("\n", "<br>")
-        self.view.appendHtml(
-            f'<span style="color:{p["faint"]}">{stamp}</span>&nbsp;&nbsp;'
-            f'<span style="color:{color}">{text}</span>')
+        self._write(stamp, message, level)
         self._lines += 1
-        if self._lines > _MAX_LINES:
-            # 截掉最旧的几百行，避免日志无限长拖慢界面
-            self._trim()
-        if at_bottom:
+        if self._auto or at_bottom:
             self.view.verticalScrollBar().setValue(
                 self.view.verticalScrollBar().maximum())
 
-    def _trim(self) -> None:
-        from PySide6.QtGui import QTextCursor
-        keep = _TRIM_TO
-        cursor = QTextCursor(self.view.document())
-        cursor.movePosition(QTextCursor.MoveOperation.Start)
-        cursor.movePosition(QTextCursor.MoveOperation.Down,
-                            QTextCursor.MoveMode.KeepAnchor, self._lines - keep)
-        cursor.removeSelectedText()
-        self._lines = keep
+    def _matches(self, level: str) -> bool:
+        return self._filter == "all" or level == self._filter
+
+    def _write(self, stamp: str, message: str, level: str) -> None:
+        p = theme.palette()
+        colors = {"ok": p["green"], "warn": p["amber"], "err": p["red"]}
+        color = colors.get(level, p["text_dim"])
+        text = html.escape(message).replace("\n", "<br>")
+        self.view.appendHtml(
+            f'<span style="color:{p["faint"]}">{stamp}</span>&nbsp;&nbsp;'
+            f'<span style="color:{color}">●</span>&nbsp;'
+            f'<span style="color:{color}">{text}</span>')
+
+    def _rebuild(self) -> None:
+        self.view.clear()
+        shown = 0
+        for stamp, message, level in self._entries:
+            if self._matches(level):
+                self._write(stamp, message, level)
+                shown += 1
+        self._lines = shown
+        if self._auto:
+            self.view.verticalScrollBar().setValue(
+                self.view.verticalScrollBar().maximum())
+
+    # ------------------------------------------------------------ 操作
+    def _set_filter(self, value) -> None:
+        self._filter = str(value)
+        self._rebuild()
+
+    def _set_auto(self, value) -> None:
+        self._auto = bool(value)
+        if self._auto:
+            self.view.verticalScrollBar().setValue(
+                self.view.verticalScrollBar().maximum())
+
+    def copy_all(self) -> None:
+        rows = [f"{stamp}  {message}" for stamp, message, level in self._entries
+                if self._matches(level)]
+        if not rows:
+            self.win.toast("当前筛选下没有日志", "info")
+            return
+        app = QApplication.instance()
+        if app is not None:
+            app.clipboard().setText("\n".join(rows))
+        self.win.toast(f"已复制 {len(rows)} 条日志", "ok")
 
     def clear(self) -> None:
+        self._entries = []
         self.view.clear()
         self._lines = 0
 
     def refresh_theme(self) -> None:
         self._dot.setStyleSheet(
             f"background: {theme.palette()['green']}; border-radius: 4px;")
+        if self._entries:
+            self._rebuild()

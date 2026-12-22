@@ -6,7 +6,7 @@ from pathlib import Path
 
 import dedup_core as core
 import dedup_tools as tools
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QMenu,
                                QStackedWidget, QVBoxLayout, QWidget)
 
@@ -167,20 +167,16 @@ class ResultsPage(Page):
         self.filter_layout.setSpacing(0)
         bl.addWidget(self.filter_holder)
         bl.addSpacing(6)
-        self.btn_sort = Button("排序", "ghost", icon="filter", height=32,
+        self.btn_sort = Button("排序", "ghost", icon="sort", height=32,
                                icon_size=14, command=self._sort_menu)
         self.btn_sim_filter = Button("筛选", "ghost", icon="filter", height=32,
                                      icon_size=14, command=self._sim_filter_menu)
         self.btn_keep = Button("保留策略", "ghost", icon="shield", height=32,
                                icon_size=14, command=self._keep_menu)
-        self.btn_keep_preview = Button("保留预览", "ghost", icon="eye",
-                                       height=32, icon_size=14,
-                                       command=self._keep_preview)
-        self.btn_history = Button("扫描历史", "ghost", icon="history",
-                                  height=32, icon_size=14,
-                                  command=self._scan_history_dialog)
+        self.btn_tool_more = Button("更多", "ghost", icon="more", height=32,
+                                    icon_size=14, command=self._tool_more_menu)
         for btn in (self.btn_sort, self.btn_sim_filter, self.btn_keep,
-                    self.btn_keep_preview, self.btn_history):
+                    self.btn_tool_more):
             bl.addWidget(btn)
         bl.addStretch(1)
         # 分页
@@ -225,27 +221,30 @@ class ResultsPage(Page):
         self.hint_label = make_label("移入回收站后可随时还原", "faint")
         self.hint_label.setVisible(False)
         ab.addWidget(self.hint_label)
+        ab.addSpacing(4)
+        self.btn_pick = Button("快捷选择", "ghost", icon="layers", height=38,
+                               icon_size=15, command=self._pick_menu)
+        self.btn_clear = Button("取消选择", "ghost", height=38,
+                                command=self.clear_selection)
+        self.btn_more = Button("更多", "ghost", icon="more", height=38,
+                               icon_size=15, command=self._footer_more_menu)
+        self.btn_delete = Button("移入回收站", "danger", icon="trash",
+                                 height=38, icon_size=15, command=self.ask_delete)
+        self.btn_delete.setFixedWidth(148)
+        for btn in (self.btn_pick, self.btn_clear, self.btn_more, self.btn_delete):
+            ab.addWidget(btn)
+        # 次要操作收进「更多」菜单，不占底栏；对象保留以便各处状态同步
         self.btn_undo_clean = Button("还原上次清理", "ghost", icon="history",
                                      height=38, icon_size=15,
                                      command=self.undo_clean)
-        self.btn_pick = Button("快捷选择", "ghost", icon="layers", height=38,
-                               icon_size=15, command=self._pick_menu)
         self.btn_pick_all = Button("全选除保留项", "ghost", icon="check",
                                    height=38, icon_size=15,
                                    command=self.pick_all_but_keep)
-        self.btn_clear = Button("取消选择", "ghost", height=38,
-                                command=self.clear_selection)
         self.btn_hardlink = Button("替换为硬链接", "ghost", icon="link",
                                    height=38, icon_size=15,
                                    command=self.ask_hardlink)
-        self.btn_delete = Button("移入回收站", "secondary", icon="trash",
-                                 height=38, icon_size=15, command=self.ask_delete)
-        self.btn_delete.setFixedWidth(142)
-        for btn in (self.btn_undo_clean, self.btn_pick, self.btn_pick_all,
-                    self.btn_clear, self.btn_hardlink, self.btn_delete):
-            ab.addWidget(btn)
         for btn in (self.btn_delete, self.btn_hardlink, self.btn_clear,
-                    self.btn_undo_clean):
+                    self.btn_undo_clean, self.btn_pick_all):
             btn.setEnabled(False)
         lay.addWidget(bar_frame)
         self.result_view = page
@@ -753,6 +752,37 @@ class ResultsPage(Page):
         act.triggered.connect(lambda: self.win.copy_text(str(item.path)))
         menu.exec(global_pos)
 
+    # ------------------------------------------------------------ 菜单
+    def _popup_above(self, button, menu: QMenu) -> None:
+        """底栏按钮的菜单向上弹，避免落到窗口外面。"""
+        menu.adjustSize()
+        pos = button.mapToGlobal(button.rect().topLeft())
+        menu.exec(QPoint(pos.x(), pos.y() - menu.sizeHint().height() - 6))
+
+    def _tool_more_menu(self) -> None:
+        menu = QMenu(self)
+        act = menu.addAction("保留预览")
+        act.triggered.connect(self._keep_preview)
+        act = menu.addAction("扫描历史")
+        act.triggered.connect(self._scan_history_dialog)
+        menu.exec(self.btn_tool_more.mapToGlobal(
+            self.btn_tool_more.rect().bottomLeft()))
+
+    def _footer_more_menu(self) -> None:
+        menu = QMenu(self)
+        has_sel = bool(self.selection) and not self.busy
+        act = menu.addAction("全选除保留项")
+        act.setEnabled(not self.busy)
+        act.triggered.connect(self.pick_all_but_keep)
+        act = menu.addAction("替换为硬链接…")
+        act.setEnabled(has_sel)
+        act.triggered.connect(self.ask_hardlink)
+        menu.addSeparator()
+        act = menu.addAction("还原上次清理")
+        act.setEnabled(self._last_cleanup is not None and not self.busy)
+        act.triggered.connect(self.undo_clean)
+        self._popup_above(self.btn_more, menu)
+
     # ------------------------------------------------------------ 排序 / 保留策略
     def _sort_menu(self) -> None:
         options = [("按可释放空间", "wasted"), ("按相似度", "similarity"),
@@ -867,7 +897,7 @@ class ResultsPage(Page):
                 continue
             act = menu.addAction(label)
             act.triggered.connect(lambda _=False, f=cb: f())
-        menu.exec(self.btn_pick.mapToGlobal(self.btn_pick.rect().bottomLeft()))
+        self._popup_above(self.btn_pick, menu)
 
     def _select_visible(self, predicate) -> None:
         self.selection.clear()

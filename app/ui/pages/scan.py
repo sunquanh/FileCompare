@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 
 import dedup_core as core
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QFileDialog, QFrame, QGridLayout, QHBoxLayout,
                                QLineEdit, QMenu, QSizePolicy, QVBoxLayout,
                                QWidget)
@@ -37,6 +37,10 @@ class ScanPage(Page):
         super().__init__(win, parent)
         self._tips_wanted = True
         self._tips_shown = True
+        self._validate_timer = QTimer(self)
+        self._validate_timer.setSingleShot(True)
+        self._validate_timer.setInterval(220)
+        self._validate_timer.timeout.connect(self._validate_path)
         self._build()
         self._on_resize()
 
@@ -58,12 +62,14 @@ class ScanPage(Page):
 
         # 目录
         self.path_card = PathCard(
-            "扫描目录", "可直接输入或粘贴路径，回车开始扫描",
+            "扫描目录", "可直接输入或粘贴路径，也可以把文件夹拖到卡片上",
             button_text="选择文件夹", icon="folder",
             placeholder=r"例如：D:\照片")
         self.path_card.set_text(st.get("last_dir", ""))
         self.path_card.edit.returnPressed.connect(self.start_scan)
+        self.path_card.edit.textChanged.connect(self._path_edited)
         self.path_card.browse_clicked.connect(self.browse)
+        self.path_card.dropped.connect(self._on_dropped)
         body.addWidget(self.path_card)
 
         # 选项区：左右两栏
@@ -122,22 +128,17 @@ class ScanPage(Page):
         opt = Card(padding=20)
         o = opt.body
         o.setSpacing(0)
-        o.addWidget(section_header("扫描选项", "settings"))
-        o.addSpacing(6)
+        head_row = QHBoxLayout()
+        head_row.setSpacing(6)
+        head_row.addWidget(section_header("扫描选项", "settings"))
+        head_row.addStretch(1)
+        self.btn_preset = Button("方案", "secondary", icon="folder-open",
+                                 height=28, icon_size=13,
+                                 command=self._preset_menu)
+        head_row.addWidget(self.btn_preset, 0, Qt.AlignmentFlag.AlignTop)
+        o.addLayout(head_row)
 
-        preset_row = QHBoxLayout()
-        preset_row.setSpacing(4)
-        preset_row.addWidget(make_label("扫描方案", "fieldLabel"))
-        preset_row.addStretch(1)
-        self.btn_load_preset = Button("载入方案", "ghost", height=28,
-                                      icon_size=13, command=self._preset_menu)
-        self.btn_save_preset = Button("保存当前", "ghost", height=28,
-                                      icon_size=13, command=self.save_preset)
-        preset_row.addWidget(self.btn_load_preset)
-        preset_row.addWidget(self.btn_save_preset)
-        o.addLayout(preset_row)
-
-        o.addSpacing(6)
+        o.addSpacing(8)
         o.addWidget(make_label("识别严格程度", "fieldLabel"))
         o.addSpacing(4)
         self.seg_strict = Segmented(
@@ -149,10 +150,56 @@ class ScanPage(Page):
         o.addSpacing(3)
         o.addWidget(self.strict_hint)
 
-        # 自定义阈值
-        o.addSpacing(8)
-        o.addWidget(make_label("自定义阈值（留空用预设）", "fieldLabel"))
+        o.addSpacing(10)
+        o.addWidget(make_label("最小文件大小", "fieldLabel"))
         o.addSpacing(4)
+        self.seg_size = Segmented(
+            [(0, "不限"), (1 << 20, "1 MB"), (10 << 20, "10 MB"),
+             (100 << 20, "100 MB")],
+            value=int(st.get("min_size", 0)), compact=True)
+        o.addWidget(self.seg_size, 0, Qt.AlignmentFlag.AlignLeft)
+
+        o.addSpacing(10)
+        self.sw_recursive = self._switch_row(
+            o, "包含子文件夹", "关闭后只扫描当前目录",
+            bool(st.get("recursive", True)))
+        o.addSpacing(4)
+        cache_row = QHBoxLayout()
+        cache_row.setSpacing(6)
+        self.sw_cache = self._switch_row(
+            cache_row, "指纹缓存", "重复扫描同一批文件时更快",
+            bool(st.get("cache", True)))
+        self.btn_clear_cache = Button("清理缓存", "ghost", height=28,
+                                      icon_size=13, command=self.clear_cache)
+        cache_row.addWidget(self.btn_clear_cache)
+        o.addLayout(cache_row)
+        o.addSpacing(4)
+        self.sw_quick = self._switch_row(
+            o, "快速扫描", "只找完全重复，跳过照片/视频/音乐/同名",
+            bool(st.get("quick_scan", False)))
+
+        # ---- 高级选项（默认折叠，避免一屏文字和输入框）
+        o.addSpacing(8)
+        adv_head = QHBoxLayout()
+        adv_head.setSpacing(8)
+        self.btn_adv = Button("高级选项", "ghost", icon="chevron-down",
+                              height=28, icon_size=13, command=self._toggle_adv)
+        adv_head.addWidget(self.btn_adv)
+        self.adv_summary = make_label("", "faint")
+        adv_head.addWidget(self.adv_summary)
+        adv_head.addStretch(1)
+        o.addLayout(adv_head)
+
+        self.adv_body = QWidget()
+        adv = QVBoxLayout(self.adv_body)
+        adv.setContentsMargins(0, 0, 0, 0)
+        adv.setSpacing(0)
+        adv.addSpacing(4)
+        adv.addWidget(make_divider())
+        adv.addSpacing(10)
+
+        adv.addWidget(make_label("自定义阈值（留空用预设）", "fieldLabel"))
+        adv.addSpacing(4)
         th = QHBoxLayout()
         th.setSpacing(6)
         th.addWidget(make_label("结构相关 ≥", "muted"))
@@ -165,51 +212,28 @@ class ScanPage(Page):
         self.layout_edit.setFixedWidth(74)
         th.addWidget(self.layout_edit)
         th.addStretch(1)
-        o.addLayout(th)
+        adv.addLayout(th)
 
-        o.addSpacing(8)
-        o.addWidget(make_label("最小文件大小", "fieldLabel"))
-        o.addSpacing(4)
-        self.seg_size = Segmented(
-            [(0, "不限"), (1 << 20, "1 MB"), (10 << 20, "10 MB"),
-             (100 << 20, "100 MB")],
-            value=int(st.get("min_size", 0)), compact=True)
-        o.addWidget(self.seg_size, 0, Qt.AlignmentFlag.AlignLeft)
-
-        o.addSpacing(8)
+        adv.addSpacing(8)
         self.exclude_edit = self._labeled_edit(
-            o, "排除目录", "例如：缓存, 备份（逗号分隔）", st.get("exclude", ""))
+            adv, "排除目录", "例如：缓存, 备份（逗号分隔）", st.get("exclude", ""))
         self.ignore_edit = self._labeled_edit(
-            o, "忽略文件/目录（扫描时跳过，完整路径，逗号分隔）",
+            adv, "忽略文件/目录（扫描时跳过，完整路径，逗号分隔）",
             r"例如：D:\旧照片\a.jpg, D:\备份（多个用逗号分隔）",
             st.get("ignore_paths", ""))
         self.protect_edit = self._labeled_edit(
-            o, "保护文件夹（永不清理）",
+            adv, "保护文件夹（永不清理）",
             r"例如：D:\照片原图（多个用逗号分隔）", st.get("protect", ""))
-        o.addWidget(make_label("保护文件夹里的文件会标记为「保护」，不会被勾选或删除",
-                               "faint", wrap=True))
+        adv.addWidget(make_label("保护文件夹里的文件会标记为「保护」，不会被勾选或删除",
+                                 "faint", wrap=True))
         self.reference_edit = self._labeled_edit(
-            o, "参考目录（只比对、不清理，可放在扫描目录之外）",
+            adv, "参考目录（只比对、不清理，可放在扫描目录之外）",
             r"例如：D:\照片原图（多个用逗号分隔）", st.get("reference", ""))
-
-        o.addSpacing(6)
-        self.sw_recursive = self._switch_row(
-            o, "包含子文件夹", "关闭后只扫描当前目录",
-            bool(st.get("recursive", True)))
-        o.addSpacing(8)
-        cache_row = QHBoxLayout()
-        cache_row.setSpacing(6)
-        self.sw_cache = self._switch_row(
-            cache_row, "指纹缓存", "重复扫描同一批文件时更快",
-            bool(st.get("cache", True)))
-        self.btn_clear_cache = Button("清理缓存", "ghost", height=28,
-                                      icon_size=13, command=self.clear_cache)
-        cache_row.addWidget(self.btn_clear_cache)
-        o.addLayout(cache_row)
-        o.addSpacing(8)
-        self.sw_quick = self._switch_row(
-            o, "快速扫描", "只找完全重复，跳过照片/视频/音乐/同名",
-            bool(st.get("quick_scan", False)))
+        self.adv_body.setVisible(False)
+        o.addWidget(self.adv_body)
+        for edit in (self.ncc_edit, self.layout_edit, self.exclude_edit,
+                     self.ignore_edit, self.protect_edit, self.reference_edit):
+            edit.textChanged.connect(self._update_adv_summary)
         o.addStretch(1)
 
         options.addWidget(detect, 1)
@@ -254,6 +278,12 @@ class ScanPage(Page):
         outer.addWidget(bar)
 
         self._strict_changed(self.seg_strict.value())
+        if self.settings.get("scan_adv_open"):
+            self.adv_body.setVisible(True)
+            self.btn_adv.setText("收起选项")
+            self.btn_adv.set_icon_name("chevron-up")
+        self._update_adv_summary()
+        self._validate_path()
 
     def _detect_notes(self) -> list[str]:
         notes = ["照片检测最常用；视频需要逐帧解码，数量多时会慢一些。"]
@@ -350,6 +380,56 @@ class ScanPage(Page):
     def _strict_changed(self, value) -> None:
         self.strict_hint.setText(_STRICT_HINTS.get(value, ""))
 
+    # ------------------------------------------------------------ 高级选项
+    def _toggle_adv(self) -> None:
+        show = self.adv_body.isHidden()
+        self.adv_body.setVisible(show)
+        self.btn_adv.setText("收起选项" if show else "高级选项")
+        self.btn_adv.set_icon_name("chevron-up" if show else "chevron-down")
+        self.settings["scan_adv_open"] = show
+        try:
+            self.settings.save()
+        except Exception:
+            pass
+
+    def _update_adv_summary(self, *_args) -> None:
+        if not hasattr(self, "adv_summary"):
+            return
+        fields = [getattr(self, name, None) for name in
+                  ("ncc_edit", "layout_edit", "exclude_edit", "ignore_edit",
+                   "protect_edit", "reference_edit")]
+        count = sum(1 for edit in fields if edit is not None and edit.text().strip())
+        if not count:
+            self.adv_summary.setText("阈值 / 排除 / 保护目录" if self.adv_body.isHidden() else "")
+            self.adv_summary.setProperty("tone", "faint")
+        else:
+            self.adv_summary.setText(f"已设 {count} 项")
+            self.adv_summary.setProperty("tone", "accent")
+        self.adv_summary.style().unpolish(self.adv_summary)
+        self.adv_summary.style().polish(self.adv_summary)
+
+    # ------------------------------------------------------------ 路径校验 / 拖放
+    def _path_edited(self, _text: str) -> None:
+        self._validate_timer.start()
+
+    def _validate_path(self) -> None:
+        raw = self.path_card.text().strip().strip('"')
+        raw = os.path.expandvars(os.path.expanduser(raw))
+        if not raw:
+            self.path_card.set_hint("可直接输入或粘贴路径，也可以把文件夹拖到卡片上")
+            self.path_card.set_state(None)
+            return
+        if Path(raw).is_dir():
+            self.path_card.set_hint("目录存在，回车或点右下角「开始扫描」", "green")
+            self.path_card.set_state("ok")
+        else:
+            self.path_card.set_hint("找不到这个文件夹，检查一下路径", "red")
+            self.path_card.set_state("bad")
+
+    def _on_dropped(self, path: str) -> None:
+        self._validate_path()
+        self.start_scan()
+
     # ------------------------------------------------------------ 缓存
     def clear_cache(self) -> None:
         if self.win.scanning:
@@ -391,7 +471,8 @@ class ScanPage(Page):
                 f"已经存在名为「{name}」的方案，要覆盖它吗？",
                 ok_text="覆盖", cancel_text="取消", icon="warning") != "ok":
             return
-        presets[name] = self.form()
+        presets[name] = dict(self.form())
+        presets[name]["path"] = raw
         self.settings["scan_presets"] = presets
         self._save_presets()
         self.win.log(f"已保存扫描方案：{name}", "ok")
@@ -399,22 +480,23 @@ class ScanPage(Page):
 
     def _preset_menu(self) -> None:
         presets = self.settings.get("scan_presets", {})
-        if not isinstance(presets, dict) or not presets:
-            dialogs.alert(self.win, "还没有保存的方案",
-                          "先设置好扫描目录和选项，再点「保存当前」即可。",
-                          icon="save")
-            return
+        if not isinstance(presets, dict):
+            presets = {}
         menu = QMenu(self)
-        for name in sorted(presets):
-            act = menu.addAction(name)
-            act.triggered.connect(lambda _=False, n=name: self.apply_preset(n))
-        menu.addSeparator()
-        remove = menu.addMenu("删除方案…")
-        for name in sorted(presets):
-            act = remove.addAction(f"删除：{name}")
-            act.triggered.connect(lambda _=False, n=name: self._delete_preset(n))
-        menu.exec(self.btn_load_preset.mapToGlobal(
-            self.btn_load_preset.rect().bottomLeft()))
+        if presets:
+            for name in sorted(presets):
+                act = menu.addAction(name)
+                act.triggered.connect(lambda _=False, n=name: self.apply_preset(n))
+            menu.addSeparator()
+            remove = menu.addMenu("删除方案")
+            for name in sorted(presets):
+                act = remove.addAction(f"删除：{name}")
+                act.triggered.connect(lambda _=False, n=name: self._delete_preset(n))
+            menu.addSeparator()
+        act = menu.addAction("保存当前为方案…")
+        act.triggered.connect(self.save_preset)
+        menu.exec(self.btn_preset.mapToGlobal(
+            self.btn_preset.rect().bottomLeft()))
 
     def _delete_preset(self, name: str) -> None:
         presets = self.settings.get("scan_presets", {})
@@ -446,12 +528,15 @@ class ScanPage(Page):
             sw.set_value(bool(data.get(key, self.settings.get(key, False))))
         if not core.video_available():
             self.sw_video.set_value(False)
+        self._validate_path()
+        self._update_adv_summary()
         self.win.log(f"已载入扫描方案：{name}", "info")
         self.win.toast(f"已载入方案「{name}」", "ok")
 
     # ------------------------------------------------------------ 路径与扫描
     def set_path(self, path) -> None:
         self.path_card.set_text(str(path or ""))
+        self._validate_path()
 
     def browse(self) -> None:
         current = self.path_card.text().strip().strip('"')
@@ -461,6 +546,7 @@ class ScanPage(Page):
             QFileDialog.Option.ShowDirsOnly)
         if chosen:
             self.path_card.set_text(os.path.normpath(chosen))
+            self._validate_path()
             self.path_card.edit.setFocus()
 
     def on_show(self) -> None:

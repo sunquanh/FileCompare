@@ -1,6 +1,7 @@
 """通用控件：卡片、开关、分段选择、标签、路径卡片、提示条、空态、进度环。"""
 from __future__ import annotations
 
+import os
 from typing import Callable, Iterable
 
 from PySide6.QtCore import (QEasingCurve, QEvent, QPoint, QPropertyAnimation,
@@ -35,6 +36,35 @@ def make_divider(parent=None, vertical: bool = False) -> QFrame:
         line.setFixedHeight(1)
         line.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
     return line
+
+
+class ElidedLabel(QLabel):
+    """按可用宽度自动省略中间部分的单行标签（文件名、状态等）。"""
+
+    def __init__(self, text: str = "", role: str = "body", parent=None):
+        super().__init__(parent)
+        self._full = str(text or "")
+        self.setObjectName(role)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(24)
+        self._apply()
+
+    def set_full_text(self, text: str) -> None:
+        self._full = str(text or "")
+        self.setToolTip(self._full if len(self._full) > 24 else "")
+        self._apply()
+
+    def full_text(self) -> str:
+        return self._full
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        self._apply()
+
+    def _apply(self) -> None:
+        fm = self.fontMetrics()
+        width = max(24, self.width() - 2)
+        super().setText(fm.elidedText(self._full, Qt.TextElideMode.ElideMiddle, width))
 
 
 def _repolish(widget: QWidget) -> None:
@@ -324,6 +354,49 @@ def link_button(text: str, command: Callable | None = None, parent=None,
     return btn
 
 
+class IconButton(QPushButton):
+    """紧凑的方形图标按钮（预览工具条用）；选中时图标换成强调色。"""
+
+    def __init__(self, icon: str, tooltip: str = "", parent=None, size: int = 32,
+                 icon_size: int = 16, command: Callable | None = None,
+                 checkable: bool = False):
+        super().__init__(parent)
+        self.setObjectName("toolBtn")
+        self._icon_name = icon
+        self._icon_size = icon_size
+        self.setFixedSize(size, size)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(tooltip)
+        self.setCheckable(bool(checkable))
+        if command is not None:
+            self.clicked.connect(lambda _=False: command())
+        self.toggled.connect(lambda _v: self._sync())
+        self._sync()
+
+    def _sync(self) -> None:
+        p = theme.palette()
+        if self.isChecked():
+            color = p["accent"]
+        elif not self.isEnabled():
+            color = p["faint"]
+        else:
+            color = p["text_dim"]
+        self.setIcon(icons.icon_qicon(self._icon_name, color, self._icon_size))
+        self.setIconSize(QSize(self._icon_size, self._icon_size))
+
+    def set_icon_name(self, name: str) -> None:
+        self._icon_name = name
+        self._sync()
+
+    def refresh_theme(self) -> None:
+        self._sync()
+
+    def changeEvent(self, event):  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.EnabledChange:
+            self._sync()
+
+
 # ---------------------------------------------------------------- 卡片
 class Card(QFrame):
     """圆角卡片：内容放进 `self.body`（QVBoxLayout）。"""
@@ -447,15 +520,21 @@ class SearchBox(QLineEdit):
 
 
 class PathCard(QFrame):
-    """「选择文件夹/照片」路径卡片：图标气泡 + 标题 + 输入框 + 浏览按钮。"""
+    """「选择文件夹/照片」路径卡片：图标气泡 + 标题 + 输入框 + 浏览按钮。
+
+    支持把文件夹/文件直接拖到卡片上；输入框可按状态着色（目录存在/不存在）。
+    """
 
     submitted = Signal()
     browse_clicked = Signal()
+    dropped = Signal(str)
 
     def __init__(self, title: str, hint: str, button_text: str = "选择文件夹",
                  icon: str = "folder", placeholder: str = "", parent=None):
         super().__init__(parent)
         self.setObjectName("card")
+        self.setAcceptDrops(True)
+        self._default_hint = hint
         outer = QVBoxLayout(self)
         outer.setContentsMargins(16, 16, 16, 16)
         row = QHBoxLayout()
@@ -485,8 +564,55 @@ class PathCard(QFrame):
     def set_text(self, value: str) -> None:
         self.edit.setText(str(value or ""))
 
-    def set_hint(self, text: str) -> None:
+    def set_hint(self, text: str, tone: str | None = None) -> None:
+        """改提示文字；tone 为 green / red / None（默认弱化色）。"""
         self.hint_label.setText(text)
+        self.hint_label.setProperty("tone", tone or "")
+        self.hint_label.style().unpolish(self.hint_label)
+        self.hint_label.style().polish(self.hint_label)
+
+    def set_state(self, state: str | None) -> None:
+        """输入框校验态：ok / bad / None。"""
+        self.edit.setProperty("state", state or "")
+        self.edit.style().unpolish(self.edit)
+        self.edit.style().polish(self.edit)
+
+    # ---- 拖放
+    @staticmethod
+    def _first_local(mime) -> str:
+        if mime is None or not mime.hasUrls():
+            return ""
+        for url in mime.urls():
+            if url.isLocalFile():
+                return os.path.normpath(url.toLocalFile())
+        return ""
+
+    def _set_drop_glow(self, on: bool) -> None:
+        self.setProperty("drop", bool(on))
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def dragEnterEvent(self, event):  # noqa: N802
+        if self._first_local(event.mimeData()):
+            event.acceptProposedAction()
+            self._set_drop_glow(True)
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):  # noqa: N802
+        self._set_drop_glow(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):  # noqa: N802
+        path = self._first_local(event.mimeData())
+        self._set_drop_glow(False)
+        if not path:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self.set_text(path)
+        self.dropped.emit(path)
+        self.submitted.emit()
 
 
 # ---------------------------------------------------------------- 空态 / 进度环
