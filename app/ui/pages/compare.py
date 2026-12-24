@@ -99,8 +99,8 @@ class CompareDialog(QDialog):
 
         body = QHBoxLayout()
         body.setSpacing(6)
-        self.pane_left = ImagePane(self, placeholder="加载中…")
-        self.pane_right = ImagePane(self, placeholder="加载中…")
+        self.pane_left = ImagePane(self, placeholder="加载中…", checkerboard=True)
+        self.pane_right = ImagePane(self, placeholder="加载中…", checkerboard=True)
         self.pane_left.set_overlay(lambda painter, pane: self._paint_overlay(
             painter, pane, 0))
         self.pane_right.set_overlay(lambda painter, pane: self._paint_overlay(
@@ -312,7 +312,11 @@ class CompareDialog(QDialog):
                 blue.append(0)
             heat = Image.merge("RGB", (gray.point(red), gray.point(green),
                                        gray.point(blue)))
-            return pil_to_qimage(heat)
+            # 半透明叠加在原图压暗灰阶轮廓上，便于一眼定位差异位置
+            base = right.convert("L").convert("RGB").point(lambda v: int(v * 0.38))
+            alpha = gray.point(lambda v: min(255, int(min(1.0, v / scale) * 230)))
+            blended = Image.composite(heat, base, alpha)
+            return pil_to_qimage(blended)
         except Exception:
             return None
 

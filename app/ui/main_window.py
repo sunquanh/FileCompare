@@ -92,6 +92,8 @@ class MainWindow(QMainWindow):
         self._closed = False
         self._result_count = 0
         self._theme_name = theme.current_name()
+        self._sidebar_collapsed = False
+        self._nav_group_labels: list[QLabel] = []
 
         self.runner = TaskRunner(self, self.log)
         self.thumbs = ThumbnailService(self, workers=4)
@@ -101,6 +103,8 @@ class MainWindow(QMainWindow):
         self._build_pages()
         self._apply_stylesheet()
         self._restore_geometry()
+        # 默认以 68px 极简图标轨启动，把最大横向空间让给内容工作区
+        self.set_sidebar_collapsed(True)
 
         self.show_page(start_page)
         self.scan_page.set_path(initial_dir or self.settings.get("last_dir", ""))
@@ -144,13 +148,17 @@ class MainWindow(QMainWindow):
 
         brand = QWidget()
         bl = QHBoxLayout(brand)
-        bl.setContentsMargins(20, 22, 20, 16)
-        bl.setSpacing(11)
+        bl.setContentsMargins(16, 20, 12, 14)
+        bl.setSpacing(10)
+        self._brand_layout = bl
         logo = QLabel()
-        logo.setPixmap(icons.logo_pixmap(38))
-        logo.setFixedSize(38, 38)
+        logo.setPixmap(icons.logo_pixmap(34))
+        logo.setFixedSize(34, 34)
         bl.addWidget(logo)
-        col = QVBoxLayout()
+        self._brand_logo = logo
+        self._brand_text_wrap = QWidget()
+        col = QVBoxLayout(self._brand_text_wrap)
+        col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(1)
         name = make_label(APP_NAME, "brandName")
         name.setObjectName("brandName")
@@ -158,7 +166,14 @@ class MainWindow(QMainWindow):
         sub = QLabel(APP_CN)
         sub.setObjectName("brandSub")
         col.addWidget(sub)
-        bl.addLayout(col, 1)
+        bl.addWidget(self._brand_text_wrap, 1)
+        self.btn_collapse = QPushButton()
+        self.btn_collapse.setObjectName("toolBtn")
+        self.btn_collapse.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_collapse.setFixedSize(26, 26)
+        self.btn_collapse.setToolTip("收起侧栏")
+        self.btn_collapse.clicked.connect(self.toggle_sidebar)
+        bl.addWidget(self.btn_collapse, 0, Qt.AlignmentFlag.AlignVCenter)
         sl.addWidget(brand)
 
         div_wrap = QHBoxLayout()
@@ -176,6 +191,7 @@ class MainWindow(QMainWindow):
         def group(text: str) -> None:
             lab = QLabel(text)
             lab.setObjectName("navGroup")
+            self._nav_group_labels.append(lab)
             sl.addWidget(lab)
 
         group("工 作 区")
@@ -195,7 +211,8 @@ class MainWindow(QMainWindow):
         sl.addStretch(1)
 
         # 状态卡
-        st_wrap = QHBoxLayout()
+        self.status_wrap_widget = QWidget()
+        st_wrap = QHBoxLayout(self.status_wrap_widget)
         st_wrap.setContentsMargins(14, 0, 14, 10)
         card = QFrame()
         card.setObjectName("statusCard")
@@ -212,31 +229,30 @@ class MainWindow(QMainWindow):
         self._status_sub = make_label("本地离线处理 · 不上传文件", "muted")
         cl.addWidget(self._status_sub)
         st_wrap.addWidget(card)
-        sl.addLayout(st_wrap)
+        sl.addWidget(self.status_wrap_widget)
 
-        # 使用说明 / 主题 / 检查更新 / 版本
+        # 使用说明 / 主题 / 设置 / 版本
         self.help_btn = self._plain_nav("使用说明", "info", self._show_help)
         sl.addWidget(self.help_btn)
         self.theme_btn = self._plain_nav("白天主题", "sun", self.toggle_theme)
         sl.addWidget(self.theme_btn)
+        self.settings_btn = self._plain_nav("偏好设置", "settings", self._show_settings)
+        sl.addWidget(self.settings_btn)
 
-        upd_wrap = QHBoxLayout()
-        upd_wrap.setContentsMargins(24, 8, 20, 8)
-        upd_wrap.setSpacing(6)
-        upd_wrap.addWidget(make_label("启动时检查新版本", "muted"))
-        upd_wrap.addStretch(1)
+        # 保留属性引用（已收纳至偏好设置弹窗）
+        self.upd_wrap_widget = QWidget()
+        self.upd_wrap_widget.setVisible(False)
         self.sw_check_update = ToggleSwitch(
             checked=bool(self.settings.get("check_update", True)),
-            command=self._on_check_update_toggle)
-        upd_wrap.addWidget(self.sw_check_update)
-        sl.addLayout(upd_wrap)
+            command=self._on_check_update_toggle, parent=self.upd_wrap_widget)
 
-        ver_wrap = QHBoxLayout()
-        ver_wrap.setContentsMargins(24, 0, 24, 14)
+        self.ver_wrap_widget = QWidget()
+        ver_wrap = QHBoxLayout(self.ver_wrap_widget)
+        ver_wrap.setContentsMargins(24, 4, 24, 14)
         ver = make_label(f"v{VERSION} · 本地离线", "faint")
         ver_wrap.addWidget(ver)
         ver_wrap.addStretch(1)
-        sl.addLayout(ver_wrap)
+        sl.addWidget(self.ver_wrap_widget)
 
         # ---- 主区域
         self.stack = QStackedWidget()
@@ -310,9 +326,52 @@ class MainWindow(QMainWindow):
             active = page is current
             color = p["accent"] if active else p["text_dim"]
             btn.setIcon(icons.icon_qicon(self._nav_icons[key], color, 17))
-        for btn in (self.help_btn, self.theme_btn):
+        for btn in (self.help_btn, self.theme_btn, self.settings_btn):
             color = p["text_dim"]
             btn.setIcon(icons.icon_qicon(btn._icon_name, color, 16))
+        if hasattr(self, "btn_collapse"):
+            ic = "chevron-right" if self._sidebar_collapsed else "chevron-left"
+            self.btn_collapse.setIcon(icons.icon_qicon(ic, p["muted"], 15))
+
+    def toggle_sidebar(self) -> None:
+        self.set_sidebar_collapsed(not self._sidebar_collapsed)
+
+    def set_sidebar_collapsed(self, collapsed: bool) -> None:
+        self._sidebar_collapsed = bool(collapsed)
+        c = self._sidebar_collapsed
+        self.sidebar.setFixedWidth(68 if c else 232)
+        self._brand_text_wrap.setVisible(not c)
+        self._brand_logo.setVisible(not c)
+        self._brand_layout.setContentsMargins(
+            0 if c else 16, 18 if c else 20, 0 if c else 12, 12 if c else 14)
+        self._brand_layout.setAlignment(
+            Qt.AlignmentFlag.AlignCenter if c else Qt.AlignmentFlag.AlignVCenter)
+        for lab in self._nav_group_labels:
+            lab.setVisible(not c)
+        self.recent_wrap.setVisible((not c) and bool(self.recent_layout.count()))
+        self.status_wrap_widget.setVisible(not c)
+        self.ver_wrap_widget.setVisible(not c)
+        for key, btn in self.nav.items():
+            label = self._nav_labels[key]
+            btn.setToolTip(label if c else "")
+            if c:
+                btn.setText("")
+            elif key == "results" and self._result_count:
+                btn.setText(f"{label}  {self._result_count}")
+            else:
+                btn.setText(label)
+        self.help_btn.setText("" if c else "使用说明")
+        self.help_btn.setToolTip("使用说明" if c else "")
+        self.settings_btn.setText("" if c else "偏好设置")
+        self.settings_btn.setToolTip("偏好设置" if c else "")
+        if c:
+            self.theme_btn.setText("")
+            self.theme_btn.setToolTip("切换主题")
+        else:
+            self._sync_theme_button()
+            self.theme_btn.setToolTip("")
+        self.btn_collapse.setToolTip("展开侧栏" if c else "收起侧栏")
+        self._sync_nav_icons()
 
     def _sync_theme_button(self) -> None:
         if self._theme_name == "dark":
@@ -438,6 +497,49 @@ class MainWindow(QMainWindow):
 
     def _show_help(self) -> None:
         dialogs.alert(self, "使用说明", _HELP_TEXT, icon="info")
+
+    def _show_settings(self) -> None:
+        from PySide6.QtWidgets import QDialog
+        from .widgets import Button, make_divider
+        dlg = QDialog(self)
+        dlg.setWindowTitle("偏好设置")
+        dlg.setFixedWidth(360)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(12)
+        lay.addWidget(make_label("偏好设置", "h2"))
+        lay.addWidget(make_divider())
+
+        r1 = QHBoxLayout()
+        c1 = QVBoxLayout()
+        c1.setSpacing(2)
+        c1.addWidget(make_label("启动时检查新版本", "body"))
+        c1.addWidget(make_label("仅查询 GitHub Releases，不上传文件", "muted"))
+        r1.addLayout(c1, 1)
+        sw_upd = ToggleSwitch(
+            checked=bool(self.settings.get("check_update", True)),
+            command=self._on_check_update_toggle)
+        r1.addWidget(sw_upd)
+        lay.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        c2 = QVBoxLayout()
+        c2.setSpacing(2)
+        c2.addWidget(make_label("深色主题", "body"))
+        c2.addWidget(make_label("关闭切换为白天浅色主题", "muted"))
+        r2.addLayout(c2, 1)
+        sw_dark = ToggleSwitch(
+            checked=(self._theme_name == "dark"),
+            command=lambda v: self.set_theme("dark" if v else "light"))
+        r2.addWidget(sw_dark)
+        lay.addLayout(r2)
+
+        lay.addSpacing(4)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        btns.addWidget(Button("完成", "primary", height=32, command=dlg.accept))
+        lay.addLayout(btns)
+        dlg.exec()
 
     def _on_check_update_toggle(self, value) -> None:
         self.settings["check_update"] = bool(value)

@@ -32,6 +32,9 @@ LIGHT = {
     "nav_hover": "#F2F4FA", "nav_active": "#E9EEFE",
     "status_bg": "#F8FAFD", "toast_bg": "#FFFFFF", "toast_border": "#DCE2EC",
     "log_bg": "#FFFFFF", "log_bar": "#F5F7FB", "selection": "#D9E4FF",
+    "darkroom": "#181B22", "dock_bg": "rgba(24, 28, 38, 224)",
+    "dock_border": "rgba(255, 255, 255, 34)", "dock_text": "#E9EDF6",
+    "dock_hover": "rgba(255, 255, 255, 24)",
 }
 
 DARK = {
@@ -59,6 +62,9 @@ DARK = {
     "nav_hover": "#161E2D", "nav_active": "#1A2440",
     "status_bg": "#0F1420", "toast_bg": "#171E2B", "toast_border": "#2B3549",
     "log_bg": "#0D121A", "log_bar": "#111723", "selection": "#2A3655",
+    "darkroom": "#11141B", "dock_bg": "rgba(22, 27, 38, 232)",
+    "dock_border": "rgba(255, 255, 255, 28)", "dock_text": "#E9EDF6",
+    "dock_hover": "rgba(255, 255, 255, 22)",
 }
 
 PALETTES = {"dark": DARK, "light": LIGHT}
@@ -127,6 +133,42 @@ QFrame#card { background: $card; border: 1px solid $border_soft; border-radius: 
 QFrame#cardHover { background: $card; border: 1px solid $border; border-radius: 16px; }
 QFrame#card[drop="true"] { background: $accent_soft; border: 1px dashed $accent; }
 QFrame#inset { background: $card_inset; border: 1px solid $border_soft; border-radius: 10px; }
+QFrame#floatingDock {
+    background: $dock_bg; border: 1px solid $dock_border; border-radius: 22px;
+}
+QFrame#floatingPop {
+    background: $dock_bg; border: 1px solid $dock_border; border-radius: 16px;
+}
+QPushButton#dockBtn {
+    background: transparent; color: $dock_text; border: none;
+    border-radius: 14px; padding: 0; font-size: 12px; font-weight: 500;
+}
+QPushButton#dockBtn:hover { background: $dock_hover; }
+QPushButton#dockBtn:checked { background: $accent; color: #FFFFFF; }
+QPushButton#dockBtn:disabled { color: $muted; background: transparent; }
+QPushButton#dockPrimary {
+    background: $accent; color: #FFFFFF; border: none;
+    border-radius: 16px; padding: 0 16px; font-size: 12px; font-weight: 600;
+}
+QPushButton#dockPrimary:hover { background: $accent_hover; }
+QPushButton#dockPrimary:disabled { background: $track_off; color: $muted; }
+QFrame#tileSwitch {
+    background: $card_inset; border: 1px solid $border_soft; border-radius: 13px;
+}
+QFrame#tileSwitch:hover { border-color: $border_strong; background: $card_hover; }
+QFrame#tileSwitch[active="true"] {
+    background: $accent_soft; border: 1.5px solid $accent;
+}
+QFrame#methodTile {
+    background: $card_inset; border: 1px solid $border_soft; border-radius: 12px;
+}
+QFrame#methodTile:hover { border-color: $border_strong; }
+QFrame#methodTile[active="true"] {
+    background: $accent_dim; border: 1.5px solid $accent;
+}
+QFrame#darkroomFrame {
+    background: $darkroom; border: none; border-radius: 0px;
+}
 QFrame#divider { background: $border_soft; max-height: 1px; min-height: 1px; }
 QFrame#boxChip { background: $chip_bg; border: 1px solid $chip_border; border-radius: 9px; }
 QFrame#boxChip:hover { border-color: $border_strong; }
@@ -168,6 +210,9 @@ QLineEdit#small { padding: 5px 8px; font-size: 12px; }
 QPushButton {
     background: transparent; color: $text_dim; border: 1px solid transparent;
     border-radius: 9px; padding: 8px 14px; font-size: 13px;
+}
+QPushButton[compact="true"] {
+    padding: 3px 9px; font-size: 12px; border-radius: 7px;
 }
 QPushButton[kind="primary"] { background: $accent; color: $on_accent; font-weight: 600; border: 1px solid $accent; }
 QPushButton[kind="primary"]:hover { background: $accent_hover; border-color: $accent_hover; }

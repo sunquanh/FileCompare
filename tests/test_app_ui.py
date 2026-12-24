@@ -416,3 +416,129 @@ def test_results_footer_compact(qapp, tmp_path, monkeypatch):
             assert not getattr(rp, name).isEnabled()
     finally:
         _close_window(win, qapp)
+
+
+def test_sidebar_collapse_and_expand(qapp, tmp_path, monkeypatch):
+    win = _new_window(qapp, tmp_path, monkeypatch, start_page="scan")
+    try:
+        # 默认以 68px 极简图标轨启动
+        assert win.sidebar.width() == 68
+        assert win.nav["watermark"].text() == ""
+        assert win.nav["watermark"].toolTip() == "照片去水印"
+        win.resize(1280, 820)
+        win.set_sidebar_collapsed(False)
+        assert win.sidebar.width() == 232
+        assert win.nav["watermark"].text() == "照片去水印"
+        assert win.nav["watermark"].toolTip() == ""
+        win.set_sidebar_collapsed(True)
+        assert win.sidebar.width() == 68
+        # 窄屏进入去水印页自动收起侧栏
+        win.set_sidebar_collapsed(False)
+        win.resize(1020, 680)
+        win.show_page("watermark")
+        assert win.sidebar.width() == 68
+    finally:
+        _close_window(win, qapp)
+
+
+def test_watermark_mask_and_method_passthrough(qapp, tmp_path, monkeypatch):
+    import numpy as np
+    from PIL import Image
+    import dedup_watermark as wm
+    from app.services import watermark as wm_svc
+
+    # 1. 画笔掩膜补图（擦除物体模式）：掩膜外像素逐字节不变，掩膜内被补平
+    rgb = np.full((64, 64, 3), 120, dtype=np.uint8)
+    rgb[20:30, 20:30] = (255, 0, 0)
+    mask = np.zeros((64, 64), dtype=bool)
+    mask[20:30, 20:30] = True
+    fixed = wm.inpaint_mask(rgb, mask, method="smooth", mode="erase")
+    assert np.array_equal(fixed[~mask], rgb[~mask])
+    assert not np.array_equal(fixed[mask], rgb[mask])
+
+    # 1b. 画笔掩膜保字反解模式：绝不把文档红块当物体擦糊，掩膜外 0 改动
+    fixed_doc = wm.inpaint_mask(rgb, mask, method="auto", mode="unblend")
+    assert np.array_equal(fixed_doc[~mask], rgb[~mask])
+
+    # 2. detect_light_preview 结构稳定
+    info = wm.detect_light_preview(rgb)
+    assert set(info) >= {"mask", "boxes", "tint", "source", "ratio", "found"}
+    assert info["mask"].shape == (64, 64)
+
+    # 3. run_light_boxes 将 method 透传到 batch_remove_light_boxes
+    captured = {}
+
+    def fake_boxes(paths, boxes, **kwargs):
+        captured.update(kwargs)
+        return {"done": 0, "skipped": 0, "failed": [], "total": len(paths),
+                "results": [], "clean": 0, "partial": 0, "unchanged": 0,
+                "rejected": 0}
+
+    monkeypatch.setattr(wm, "batch_remove_light_boxes", fake_boxes)
+    wm_svc.run_light_boxes([tmp_path / "a.png"], [(0.1, 0.1, 0.3, 0.3)],
+                           method="patchmatch")
+    assert captured.get("method") == "patchmatch"
+
+    # 4. 换图默认清空旧框；开启 keep_boxes 后保留旧框；多图队列显示正常
+    p1 = tmp_path / "one.png"
+    p2 = tmp_path / "two.png"
+    Image.new("RGB", (80, 60), (200, 200, 200)).save(p1)
+    Image.new("RGB", (80, 60), (180, 210, 220)).save(p2)
+    win = _new_window(qapp, tmp_path, monkeypatch, start_page="watermark")
+    try:
+        page = win.watermark_page
+        page.set_photo(str(p1))
+        page.add_box((0.1, 0.1, 0.4, 0.4))
+        assert len(page.boxes) == 1
+        page.set_photo(str(p2))
+        assert len(page.boxes) == 0
+
+        page.sw_keep_boxes.setChecked(True)
+        page.add_box((0.2, 0.2, 0.5, 0.5))
+        page.set_photo(str(p1))
+        assert len(page.boxes) == 1
+
+        page.set_photos([str(p1), str(p2)])
+        assert not page.queue_bar.isHidden()
+        assert len(page._queue) == 2
+        page._clear_queue()
+        assert page.queue_bar.isHidden()
+    finally:
+        _close_window(win, qapp)
+
+
+def test_split_pane_brush_mask_export(qapp):
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QImage, QMouseEvent
+    from app.ui.imageview import SplitPane
+
+    img = QImage(160, 120, QImage.Format.Format_RGB32)
+    img.fill(Qt.GlobalColor.white)
+    pane = SplitPane()
+    pane.resize(320, 240)
+    pane.set_before(img)
+    pane.set_tool("brush")
+    pane.set_brush_size(24)
+    pane.show()
+    _pump(qapp, 0.03)
+    rect = pane.image_rect()
+    p0 = QPointF(rect.center().x() - 20, rect.center().y())
+    p1 = QPointF(rect.center().x() + 20, rect.center().y())
+
+    for kind, pos, buttons in (
+        (QMouseEvent.Type.MouseButtonPress, p0, Qt.MouseButton.LeftButton),
+        (QMouseEvent.Type.MouseMove, p1, Qt.MouseButton.LeftButton),
+        (QMouseEvent.Type.MouseButtonRelease, p1, Qt.MouseButton.NoButton),
+    ):
+        ev = QMouseEvent(kind, pos, pane.mapToGlobal(pos.toPoint()),
+                         Qt.MouseButton.LeftButton, buttons,
+                         Qt.KeyboardModifier.NoModifier)
+        qapp.sendEvent(pane, ev)
+
+    assert pane.has_mask()
+    mask = pane.export_mask_bool()
+    assert mask is not None and mask.shape == (120, 160) and mask.any()
+    pane.clear_mask()
+    assert not pane.has_mask()
+    assert pane.export_mask_bool() is None
+    pane.close()

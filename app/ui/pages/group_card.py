@@ -157,6 +157,12 @@ class TileArea(QWidget):
                 painter.save()
                 painter.setClipPath(clip)
                 painter.drawImage(thumb, img)
+                if selected:
+                    dim = QColor(p["red"])
+                    dim.setAlpha(72)
+                    painter.fillRect(thumb, dim)
+                    shade = QColor(10, 12, 18, 92)
+                    painter.fillRect(thumb, shade)
                 painter.restore()
             else:
                 if core.is_video(item.path):
@@ -318,8 +324,25 @@ class GroupCard(QFrame):
         head.addWidget(Chip(group.kind, icon=icon, color=color, bg=dim,
                             height=26, font_size=12))
         head.addWidget(make_label(f"{len(group.items)} 个版本", "muted"))
+        if group.items and len(group.items) >= 2:
+            keep_idx = min(max(0, group.keep), len(group.items) - 1)
+            reclaim = sum(it.size for i, it in enumerate(group.items) if i != keep_idx)
+            if reclaim > 0:
+                head.addWidget(Chip(f"可省 {core.human_size(reclaim)}",
+                                    color="green", bg="green_dim",
+                                    height=22, font_size=11))
         if group.similarity < 100 and group.kind not in (core.KIND_EXACT,):
-            head.addWidget(make_label(f"相似度 {group.similarity}%", "muted"))
+            sim_val = max(0, min(100, int(group.similarity)))
+            bar = QFrame()
+            bar.setFixedSize(48, 6)
+            bar.setStyleSheet(
+                f"background: {theme.palette()['track_off']}; border-radius: 3px;")
+            fill = QFrame(bar)
+            fill.setGeometry(0, 0, max(4, int(48 * sim_val / 100)), 6)
+            fill_color = theme.palette()["green" if sim_val >= 95 else ("amber" if sim_val >= 85 else "accent")]
+            fill.setStyleSheet(f"background: {fill_color}; border-radius: 3px;")
+            head.addWidget(bar, 0, Qt.AlignmentFlag.AlignVCenter)
+            head.addWidget(make_label(f"{sim_val}%", "muted"))
         head.addStretch(1)
         head.addWidget(link_button("重置", lambda: results.reset_group(self),
                                    icon="refresh"))

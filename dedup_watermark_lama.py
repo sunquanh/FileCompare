@@ -22,6 +22,23 @@ SIZE = 512
 _session = None
 _session_path = None
 _lock = threading.Lock()
+_stage_cb = None
+
+
+def set_stage_callback(callback) -> None:
+    """注册阶段状态回调 callback(text: str)，用于向界面汇报加载/推理进度。"""
+    global _stage_cb
+    _stage_cb = callback
+
+
+def _emit_stage(text: str) -> None:
+    cb = _stage_cb
+    if cb is None:
+        return
+    try:
+        cb(str(text))
+    except Exception:
+        pass
 
 
 def _roots():
@@ -79,6 +96,7 @@ def _session_for(path):
     with _lock:
         if _session is not None and _session_path == str(path):
             return _session
+        _emit_stage("正在加载 LaMa 模型…")
         import onnxruntime as ort
         options = ort.SessionOptions()
         # 实测 8 逻辑核：4 线程 7.1 s，默认/8 线程 11.6 s，2 线程 11.6 s
@@ -262,16 +280,17 @@ def _tiled_inpaint(session, rgb_roi: np.ndarray, mask_roi: np.ndarray,
         xs.append(w - tw)
     acc = np.zeros((h, w, 3), dtype=np.float32)
     weight = np.zeros((h, w, 1), dtype=np.float32)
-    for y0 in ys:
-        for x0 in xs:
-            y1, x1 = y0 + th, x0 + tw
-            sub = mask_roi[y0:y1, x0:x1]
-            if not sub.any():
-                continue
-            filled = _run_tile(session, rgb_roi[y0:y1, x0:x1], sub, dilate)
-            a = _feather(sub, feather)[..., None]
-            acc[y0:y1, x0:x1] += filled * a
-            weight[y0:y1, x0:x1] += a
+    tiles = [(y0, x0) for y0 in ys for x0 in xs
+             if mask_roi[y0:y0 + th, x0:x0 + tw].any()]
+    total_tiles = len(tiles)
+    for idx, (y0, x0) in enumerate(tiles, 1):
+        y1, x1 = y0 + th, x0 + tw
+        sub = mask_roi[y0:y1, x0:x1]
+        _emit_stage(f"正在推理第 {idx}/{total_tiles} 块…")
+        filled = _run_tile(session, rgb_roi[y0:y1, x0:x1], sub, dilate)
+        a = _feather(sub, feather)[..., None]
+        acc[y0:y1, x0:x1] += filled * a
+        weight[y0:y1, x0:x1] += a
     return np.where(weight > 0, acc / np.maximum(weight, 1e-6), rgb_roi)
 
 

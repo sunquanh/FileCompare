@@ -152,9 +152,25 @@ class ResultsPage(Page):
         # 汇总标签
         chips_wrap = QWidget()
         self.chips_layout = QHBoxLayout(chips_wrap)
-        self.chips_layout.setContentsMargins(32, 0, 32, 10)
+        self.chips_layout.setContentsMargins(32, 0, 32, 8)
         self.chips_layout.setSpacing(8)
         lay.addWidget(chips_wrap)
+
+        # 彩色分段空间占比仪表条
+        self.space_bar_wrap = QWidget()
+        sb_lay = QHBoxLayout(self.space_bar_wrap)
+        sb_lay.setContentsMargins(32, 0, 32, 10)
+        sb_lay.setSpacing(0)
+        self.space_bar = QFrame()
+        self.space_bar.setFixedHeight(8)
+        self.space_bar.setStyleSheet(
+            f"background: {theme.palette()['track_off']}; border-radius: 4px;")
+        self.space_bar_layout = QHBoxLayout(self.space_bar)
+        self.space_bar_layout.setContentsMargins(0, 0, 0, 0)
+        self.space_bar_layout.setSpacing(2)
+        sb_lay.addWidget(self.space_bar, 1)
+        self.space_bar_wrap.setVisible(False)
+        lay.addWidget(self.space_bar_wrap)
 
         # 工具条
         bar = QWidget()
@@ -536,6 +552,49 @@ class ResultsPage(Page):
                 f"{skipped} 个无法解析", icon="warning", color="amber",
                 bg="amber_dim"))
         self.chips_layout.addStretch(1)
+        self._refresh_space_bar()
+
+    def _refresh_space_bar(self) -> None:
+        while self.space_bar_layout.count():
+            item = self.space_bar_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        if not self.result or not getattr(self.result, "groups", None):
+            self.space_bar_wrap.setVisible(False)
+            return
+        totals: dict[str, int] = {}
+        for g in self.result.groups:
+            if len(g.items) < 2:
+                continue
+            keep_idx = min(max(0, g.keep), len(g.items) - 1)
+            reclaim = sum(it.size for i, it in enumerate(g.items) if i != keep_idx)
+            if reclaim > 0:
+                totals[g.kind] = totals.get(g.kind, 0) + reclaim
+        grand = sum(totals.values())
+        if grand <= 0:
+            self.space_bar_wrap.setVisible(False)
+            return
+        color_map = {
+            core.KIND_EXACT: "accent",
+            core.KIND_PHOTO: "amber",
+            core.KIND_VIDEO: "violet",
+            core.KIND_AUDIO: "teal",
+            core.KIND_FORMAT: "blue",
+            core.KIND_NAME: "pink",
+            core.KIND_DIR: "orange",
+            core.KIND_ARCHIVE: "cyan",
+        }
+        p = theme.palette()
+        for kind, val in sorted(totals.items(), key=lambda kv: -kv[1]):
+            seg = QFrame()
+            seg.setFixedHeight(8)
+            c = p.get(color_map.get(kind, "accent"), p["accent"])
+            seg.setStyleSheet(f"background: {c}; border-radius: 3px;")
+            seg.setToolTip(f"{kind}：可释放 {core.human_size(val)} ({val * 100 / grand:.0f}%)")
+            self.space_bar_layout.addWidget(seg, max(1, int(val * 1000 / grand)))
+        self.space_bar_wrap.setVisible(True)
 
     def _rebuild_filters(self) -> None:
         while self.filter_layout.count():

@@ -32,7 +32,8 @@ hiddenimports = (
        "dedup_core", "dedup_models", "dedup_cache", "dedup_exact",
        "dedup_photos", "dedup_photo_embed", "dedup_names", "dedup_video",
        "dedup_audio", "dedup_files", "dedup_tools", "dedup_watermark",
-       "dedup_watermark_lama", "dedup_watermark_template"]
+       "dedup_watermark_inpaint", "dedup_watermark_lama",
+       "dedup_watermark_template", "dedup_pdf", "dedup_privacy"]
 )
 
 a = Analysis(

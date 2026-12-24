@@ -287,12 +287,17 @@ class Button(QPushButton):
 
     def __init__(self, text: str = "", kind: str = "secondary", icon: str | None = None,
                  parent=None, height: int | None = None, icon_size: int = 16,
-                 command: Callable | None = None, tooltip: str = ""):
+                 command: Callable | None = None, tooltip: str = "",
+                 compact: bool | None = None):
         super().__init__(text, parent)
         self._kind = kind
         self._icon_name = icon
         self._icon_size = icon_size
         self.setProperty("kind", kind)
+        use_compact = bool(compact) if compact is not None else (
+            height is not None and height <= 30)
+        if use_compact:
+            self.setProperty("compact", True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         if height:
             self.setFixedHeight(height)

@@ -13,13 +13,15 @@ class ImagePane(QWidget):
 
     def __init__(self, parent=None, placeholder: str = "加载中…",
                  zoom_enabled: bool = True, pan_enabled: bool = True,
-                 placeholder_color: str = "muted"):
+                 placeholder_color: str = "muted", checkerboard: bool = False):
         super().__init__(parent)
         self._image: QImage | None = None
         self._placeholder = placeholder
         self._placeholder_color = placeholder_color
         self._zoom_enabled = zoom_enabled
         self._pan_enabled = pan_enabled
+        self._checkerboard = checkerboard
+        self._darkroom = False
         self.zoom = 0.0                      # 0 表示适应窗口
         self.pan = [0.0, 0.0]                # 相对居中位置的像素偏移
         self._drag = None
@@ -89,7 +91,15 @@ class ImagePane(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        painter.fillRect(self.rect(), QColor(p["card_inset"]))
+        bg = QColor(p["darkroom"]) if self._darkroom else QColor(p["card_inset"])
+        painter.fillRect(self.rect(), bg)
+        if self._checkerboard:
+            tile = 14
+            alt = QColor(p["bg_soft"])
+            for y in range(0, self.height(), tile):
+                start = 0 if (y // tile) % 2 == 0 else tile
+                for x in range(start, self.width(), tile * 2):
+                    painter.fillRect(x, y, tile, tile, alt)
         img = self._image
         if img is None or img.isNull():
             painter.setPen(QColor(p[self._placeholder_color]))
@@ -159,6 +169,8 @@ class SplitPane(QWidget):
     box_added = Signal(object)
     box_removed = Signal(int)
     split_changed = Signal(float)
+    mask_changed = Signal(bool)
+    zoom_changed = Signal(float)
 
     def __init__(self, parent=None, placeholder: str = "加载中…",
                  zoom_enabled: bool = True, pan_enabled: bool = True,
@@ -174,7 +186,10 @@ class SplitPane(QWidget):
         self._editable_boxes = editable_boxes
         self._box_provider = box_provider
         self._box_labels = box_labels
+        self._checkerboard = False
+        self._darkroom = False
         self._mode = "before"            # before | after | split
+        self._tool = "auto"              # auto | split | box | brush | eraser | pan
         self._split = 0.5
         self.zoom = 0.0                  # 0 表示适应窗口
         self.pan = [0.0, 0.0]
@@ -182,12 +197,26 @@ class SplitPane(QWidget):
         self._box_drag = None            # (x0, y0)
         self._box_cur = None             # (x, y)
         self._hover_div = False
+        self._brush_size = 28            # 屏幕像素直径
+        self._mask_img: QImage | None = None
+        self._mask_dirty = False
+        self._painting = False
+        self._last_paint_pt: QPointF | None = None
+        self._hover_pos: QPointF | None = None
+        self._overlay_img: QImage | None = None
+        self._space_pan = False
         self.setMouseTracking(True)
         self.setMinimumSize(160, 120)
 
     # ------------------------------------------------------------ 数据
+    def set_darkroom(self, enabled: bool) -> None:
+        self._darkroom = bool(enabled)
+        self.update()
+
     def set_before(self, image: QImage | None) -> None:
         self._before = image
+        self._overlay_img = None
+        self._init_mask_for(image)
         if image is None:
             self._after = None
             self._mode = "before"
@@ -200,12 +229,87 @@ class SplitPane(QWidget):
         self.update()
 
     def set_images(self, before: QImage | None, after: QImage | None) -> None:
+        same_size = (self._before is not None and before is not None
+                     and self._before.size() == before.size())
         self._before = before
         self._after = after
+        if not same_size:
+            self._init_mask_for(before)
         self._mode = "split" if (before is not None and after is not None) else "before"
         self._split = 0.5
         self.zoom = 0.0
         self.pan = [0.0, 0.0]
+        self.zoom_changed.emit(self.scale())
+        self.update()
+
+    def _init_mask_for(self, image: QImage | None) -> None:
+        if image is None or image.isNull():
+            self._mask_img = None
+            self._mask_dirty = False
+            self.mask_changed.emit(False)
+            return
+        self._mask_img = QImage(image.width(), image.height(),
+                                QImage.Format.Format_ARGB32_Premultiplied)
+        self._mask_img.fill(Qt.GlobalColor.transparent)
+        self._mask_dirty = False
+        self.mask_changed.emit(False)
+
+    def tool(self) -> str:
+        return self._tool
+
+    def set_tool(self, tool: str) -> None:
+        if tool not in ("auto", "split", "box", "brush", "eraser", "pan"):
+            tool = "auto"
+        self._tool = tool
+        self._box_drag = None
+        self._box_cur = None
+        self._painting = False
+        self._last_paint_pt = None
+        self.update()
+
+    def set_brush_size(self, size: int) -> None:
+        self._brush_size = max(4, min(140, int(size)))
+        self.update()
+
+    def brush_size(self) -> int:
+        return self._brush_size
+
+    def has_mask(self) -> bool:
+        return bool(self._mask_dirty and self._mask_img is not None)
+
+    def clear_mask(self) -> None:
+        if self._mask_img is not None:
+            self._mask_img.fill(Qt.GlobalColor.transparent)
+        self._mask_dirty = False
+        self.mask_changed.emit(False)
+        self.update()
+
+    def export_mask_bool(self):
+        """将当前画笔掩膜导出为 bool numpy 数组（与 before 图像同尺寸）。"""
+        import numpy as np
+        if self._mask_img is None or not self._mask_dirty:
+            return None
+        img = self._mask_img.convertToFormat(QImage.Format.Format_RGBA8888)
+        w, h = img.width(), img.height()
+        ptr = img.constBits()
+        arr = np.frombuffer(ptr, dtype=np.uint8).reshape((h, img.bytesPerLine() // 4, 4))
+        alpha = arr[:, :w, 3]
+        mask = alpha > 16
+        return mask.copy() if mask.any() else None
+
+    def set_overlay_mask(self, mask_bool) -> None:
+        """设置水印检测高亮叠加层（bool numpy 数组），None 则清除。"""
+        import numpy as np
+        if mask_bool is None or not np.any(mask_bool):
+            self._overlay_img = None
+            self.update()
+            return
+        m = np.asarray(mask_bool, dtype=bool)
+        h, w = m.shape
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        rgba[m] = (245, 181, 68, 128)  # 琥珀色半透明高亮
+        qimg = QImage(rgba.data, w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
+        self._overlay_img = qimg
         self.update()
 
     def set_placeholder(self, text: str) -> None:
@@ -338,7 +442,15 @@ class SplitPane(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        painter.fillRect(self.rect(), QColor(p["card_inset"]))
+        bg = QColor(p["darkroom"]) if self._darkroom else QColor(p["card_inset"])
+        painter.fillRect(self.rect(), bg)
+        if self._checkerboard:
+            tile = 14
+            alt = QColor(p["bg_soft"])
+            for y in range(0, self.height(), tile):
+                start = 0 if (y // tile) % 2 == 0 else tile
+                for x in range(start, self.width(), tile * 2):
+                    painter.fillRect(x, y, tile, tile, alt)
         before, after = self._before, self._after
         if (before is None or before.isNull()) and (after is None or after.isNull()):
             self.paint_empty(painter)
@@ -363,7 +475,20 @@ class SplitPane(QWidget):
             painter.drawImage(target, after)
         else:
             painter.drawImage(target, before if before is not None else after)
+        if self._overlay_img is not None and not self._overlay_img.isNull():
+            painter.drawImage(target, self._overlay_img)
+        if self._mask_img is not None and self._mask_dirty:
+            painter.drawImage(target, self._mask_img)
         self._paint_boxes(painter, target, p)
+        if (self._tool in ("brush", "eraser") and self._hover_pos is not None
+                and target.contains(self._hover_pos)):
+            r = self._brush_size / 2.0
+            color = QColor("#EB484D") if self._tool == "brush" else QColor("#38BDF8")
+            painter.setPen(QPen(color, 1.5))
+            fill = QColor(color)
+            fill.setAlpha(35)
+            painter.setBrush(fill)
+            painter.drawEllipse(self._hover_pos, r, r)
         painter.end()
 
     def _paint_divider(self, painter: QPainter, target: QRectF, p: dict) -> None:
@@ -440,7 +565,55 @@ class SplitPane(QWidget):
                 painter.setPen(pen)
                 painter.drawRect(rect)
 
+    def _paint_stroke(self, p0: QPointF, p1: QPointF) -> None:
+        if self._mask_img is None:
+            return
+        rect = self.image_rect()
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+        sx = self._mask_img.width() / rect.width()
+        sy = self._mask_img.height() / rect.height()
+        img_p0 = QPointF((p0.x() - rect.left()) * sx, (p0.y() - rect.top()) * sy)
+        img_p1 = QPointF((p1.x() - rect.left()) * sx, (p1.y() - rect.top()) * sy)
+        pen_w = max(2.0, self._brush_size * (sx + sy) / 2.0)
+
+        painter = QPainter(self._mask_img)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self._tool == "eraser":
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+            pen = QPen(Qt.GlobalColor.transparent, pen_w,
+                       Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                       Qt.PenJoinStyle.RoundJoin)
+        else:
+            color = QColor(235, 72, 77, 138)
+            pen = QPen(color, pen_w,
+                       Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                       Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        if img_p0 == img_p1:
+            painter.setBrush(pen.color())
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(img_p0, pen_w / 2.0, pen_w / 2.0)
+        else:
+            painter.drawLine(img_p0, img_p1)
+        painter.end()
+        if self._tool == "brush":
+            was_dirty = self._mask_dirty
+            self._mask_dirty = True
+            if not was_dirty:
+                self.mask_changed.emit(True)
+        else:
+            self.mask_changed.emit(self._mask_dirty)
+        self.update()
+
     # ------------------------------------------------------------ 交互
+    def set_space_pan(self, active: bool) -> None:
+        self._space_pan = bool(active)
+        if active:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            self.unsetCursor()
+
     def wheelEvent(self, event):  # noqa: N802
         if not self._zoom_enabled or self._active() is None:
             return
@@ -450,6 +623,7 @@ class SplitPane(QWidget):
         base = self.zoom if self.zoom > 0 else self.fit_scale()
         factor = 1.15 if delta > 0 else 1 / 1.15
         self.zoom = max(0.05, min(12.0, base * factor))
+        self.zoom_changed.emit(self.scale())
         self.update()
         event.accept()
 
@@ -457,6 +631,10 @@ class SplitPane(QWidget):
         pos = event.position()
         if self._active() is None:
             super().mousePressEvent(event)
+            return
+        if event.button() == Qt.MouseButton.MiddleButton and self._pan_enabled:
+            self._drag = ("pan", pos.x(), pos.y(), list(self.pan))
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
         if event.button() == Qt.MouseButton.RightButton:
             if self._editable_boxes:
@@ -467,13 +645,27 @@ class SplitPane(QWidget):
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
-        if self._mode == "split":
+        if self._tool == "pan" or self._space_pan:
+            self._drag = ("pan", pos.x(), pos.y(), list(self.pan))
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            return
+        if self._tool in ("brush", "eraser") and self._mask_img is not None:
+            self._painting = True
+            self._last_paint_pt = pos
+            self._paint_stroke(pos, pos)
+            return
+        if self._tool == "box" and self._editable_boxes:
+            self._box_drag = (pos.x(), pos.y())
+            self._box_cur = (pos.x(), pos.y())
+            self.update()
+            return
+        if self._mode == "split" and self._tool in ("auto", "split"):
             if self._near_divider(pos.x()) or self.zoom <= 0 or not self._pan_enabled:
                 self._drag = ("split", pos.x(), pos.y(), self._split)
             else:
                 self._drag = ("pan", pos.x(), pos.y(), list(self.pan))
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
-        elif self._editable_boxes:
+        elif self._editable_boxes and self._tool in ("auto", "box"):
             self._box_drag = (pos.x(), pos.y())
             self._box_cur = (pos.x(), pos.y())
             self.update()
@@ -484,6 +676,11 @@ class SplitPane(QWidget):
 
     def mouseMoveEvent(self, event):  # noqa: N802
         pos = event.position()
+        self._hover_pos = pos
+        if self._painting and self._last_paint_pt is not None:
+            self._paint_stroke(self._last_paint_pt, pos)
+            self._last_paint_pt = pos
+            return
         if self._drag is not None:
             kind, x0, y0, base = self._drag
             if kind == "split":
@@ -503,7 +700,16 @@ class SplitPane(QWidget):
             return
         rect = self.image_rect()
         inside = rect.contains(pos)
-        if self._mode == "split":
+        if self._tool == "pan" or self._space_pan:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        elif self._tool in ("brush", "eraser"):
+            self.setCursor(Qt.CursorShape.BlankCursor if inside
+                           else Qt.CursorShape.ArrowCursor)
+            self.update()
+        elif self._tool == "box" and self._editable_boxes:
+            self.setCursor(Qt.CursorShape.CrossCursor if inside
+                           else Qt.CursorShape.ArrowCursor)
+        elif self._mode == "split" and self._tool in ("auto", "split"):
             near = self._near_divider(pos.x())
             if near != self._hover_div:
                 self._hover_div = near
@@ -517,7 +723,16 @@ class SplitPane(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):  # noqa: N802
+        if event.button() == Qt.MouseButton.MiddleButton and self._drag is not None:
+            self._drag = None
+            self.unsetCursor()
+            return
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._painting:
+                self._painting = False
+                self._last_paint_pt = None
+                self.update()
+                return
             if self._box_drag is not None and self._box_cur is not None:
                 a = self._to_frac(*self._box_drag)
                 b = self._to_frac(*self._box_cur)
@@ -536,10 +751,15 @@ class SplitPane(QWidget):
 
     def mouseDoubleClickEvent(self, event):  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton and self._zoom_enabled:
-            self.reset_view()
-            return
+            if self._tool not in ("brush", "eraser", "box"):
+                self.reset_view()
+                self.zoom_changed.emit(self.scale())
+                return
         super().mouseDoubleClickEvent(event)
 
     def leaveEvent(self, event):  # noqa: N802
         self._hover_div = False
+        self._hover_pos = None
+        if self._tool in ("brush", "eraser"):
+            self.update()
         super().leaveEvent(event)
